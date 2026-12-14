@@ -24,3 +24,12 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 | Time to first token, cold start (first request after Ollama starts) | ~896 ms |
 | Time to first token, warm | 16–36 ms |
 | "Say hi": prompt / completion tokens | 27 / 3 |
+
+## D-04 · Client disconnect and mid-stream failures · 2026-12-13
+**Decision:** always close the upstream stream when the response ends, and shield the close from cancellation.
+**Measured:** client left after 26 of 200 mock chunks → upstream stopped at 26 (87% of generation saved).
+**Mid-stream drop:** after the first byte the status is already 200, so the gateway sends an SSE error event instead of retrying.
+
+## D-05 · Testing approach · 2026-12-13
+**Decision:** run the gateway and the mock in memory with httpx.ASGITransport.
+**Why:** 8 tests run in 0.1 s with no ports, Ollama or Docker; Testcontainers will be added once Redis is involved.
