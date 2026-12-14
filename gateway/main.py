@@ -1,16 +1,23 @@
-"""TokenGate - Day 1: an OpenAI-compatible proxy that forwards to Ollama.
+"""TokenGate: an OpenAI-compatible gateway in front of LLM providers.
 
 Run:  uvicorn gateway.main:app --reload --port 8080
+Use the mock instead of Ollama:
+      UPSTREAM_BASE_URL=http://localhost:9000/v1 uvicorn gateway.main:app --reload --port 8080
 """
 
 import json
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 
+import anyio
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
+
+from gateway.log import log_event
 
 UPSTREAM_BASE_URL = os.getenv("UPSTREAM_BASE_URL", "http://localhost:11434/v1")
 UPSTREAM_API_KEY = os.getenv("UPSTREAM_API_KEY", "ollama")  # Ollama ignores the key
@@ -23,6 +30,7 @@ TIMEOUT = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)
 async def lifespan(app: FastAPI):
     # One shared client = connection pooling. Never create a client per request.
     app.state.http = httpx.AsyncClient(base_url=UPSTREAM_BASE_URL, timeout=TIMEOUT)
+    log_event("startup", upstream=UPSTREAM_BASE_URL)
     yield
     await app.state.http.aclose()
 
@@ -30,60 +38,104 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="TokenGate", lifespan=lifespan)
 
 
-def openai_error(status: int, message: str, err_type: str) -> JSONResponse:
-    """Errors in the same shape OpenAI uses, so the OpenAI SDK can parse them."""
+class ClosingStreamingResponse(StreamingResponse):
+    """A StreamingResponse that ALWAYS closes its generator when it ends.
+
+    Without this, when the client disconnects, the generator may stay paused until
+    garbage collection, and the upstream LLM keeps generating tokens nobody reads.
+    """
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except (ClientDisconnect, OSError):
+            pass  # client is gone; _relay() logs it as client_disconnected
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if aclose is not None:
+                with anyio.CancelScope(shield=True):
+                    await aclose()
+
+
+def get_request_id(request: Request) -> str:
+    """Reuse the caller's id if they sent one, so one id follows the request everywhere."""
+    return request.headers.get("x-request-id") or str(uuid.uuid4())
+
+
+def ms_since(start: float) -> float:
+    return round((time.perf_counter() - start) * 1000, 1)
+
+
+def openai_error(status: int, message: str, err_type: str, request_id: str) -> JSONResponse:
+    """Errors in OpenAI's shape (so the SDK can parse them), always with the request id."""
     return JSONResponse(
         status_code=status,
         content={"error": {"message": message, "type": err_type, "code": None}},
+        headers={"x-request-id": request_id},
     )
 
 
 @app.get("/health/live")
-async def live():
-    return {"status": "ok"}
+async def live(request: Request):
+    return JSONResponse({"status": "ok"}, headers={"x-request-id": get_request_id(request)})
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
-    request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+    start = time.perf_counter()
+    request_id = get_request_id(request)
 
     try:
         body = await request.json()
-    except json.JSONDecodeError:
-        return openai_error(400, "Request body must be JSON", "invalid_request_error")
+    except ValueError:
+        log_event("request_done", request_id=request_id, status=400, outcome="invalid_json")
+        return openai_error(400, "Request body must be JSON", "invalid_request_error", request_id)
     if not isinstance(body, dict) or "model" not in body or "messages" not in body:
-        return openai_error(400, "'model' and 'messages' are required", "invalid_request_error")
+        log_event("request_done", request_id=request_id, status=400, outcome="missing_fields")
+        return openai_error(400, "'model' and 'messages' are required", "invalid_request_error", request_id)
+
+    stream = body.get("stream") is True
+    fields = {"request_id": request_id, "model": body.get("model"), "stream": stream}
 
     http: httpx.AsyncClient = request.app.state.http
     headers = {"Authorization": f"Bearer {UPSTREAM_API_KEY}", "x-request-id": request_id}
     upstream_req = http.build_request("POST", "/chat/completions", json=body, headers=headers)
 
     # Open the upstream connection BEFORE we send anything to the client.
-    # Until the first byte goes out we can still return a clean error (or, from Day 5, retry).
+    # Until the first byte goes out we can still return a clean error (later: retry).
     try:
         upstream = await http.send(upstream_req, stream=True)
     except httpx.ConnectError:
-        return openai_error(502, "Upstream is unreachable (is Ollama running?)", "upstream_error")
+        log_event("request_done", **fields, status=502, outcome="upstream_unreachable", total_ms=ms_since(start))
+        return openai_error(502, "Upstream is unreachable (is Ollama running?)", "upstream_error", request_id)
     except httpx.TimeoutException:
-        return openai_error(504, "Upstream timed out before responding", "upstream_timeout")
+        log_event("request_done", **fields, status=504, outcome="upstream_timeout", total_ms=ms_since(start))
+        return openai_error(504, "Upstream timed out before responding", "upstream_timeout", request_id)
+    except httpx.TransportError:
+        log_event("request_done", **fields, status=502, outcome="upstream_transport_error", total_ms=ms_since(start))
+        return openai_error(502, "Upstream connection failed", "upstream_error", request_id)
+
+    upstream_ms = ms_since(start)
 
     if upstream.status_code >= 400:
-        # Upstream said no (bad model name, 429, 500...). Pass its status and body through.
+        # Upstream said no (bad model, 429, 500...). Pass its status and body through.
         error_body = await upstream.aread()
         await upstream.aclose()
+        log_event("request_done", **fields, status=upstream.status_code, outcome="upstream_error",
+                  upstream_ms=upstream_ms, total_ms=ms_since(start))
         return JSONResponse(
             status_code=upstream.status_code,
             content=_safe_json(error_body),
             headers={"x-request-id": request_id},
         )
 
-    if body.get("stream") is True:
-        return StreamingResponse(
-            _relay(upstream),
+    if stream:
+        return ClosingStreamingResponse(
+            _relay(upstream, fields, start, upstream_ms),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",  # tells nginx (Day 8) not to buffer the stream
+                "X-Accel-Buffering": "no",  # tells nginx not to buffer the stream
                 "x-request-id": request_id,
             },
         )
@@ -91,22 +143,42 @@ async def chat_completions(request: Request):
     # Non-streaming: read the whole answer and return it.
     data = await upstream.aread()
     await upstream.aclose()
+    log_event("request_done", **fields, status=200, outcome="ok", upstream_ms=upstream_ms, total_ms=ms_since(start))
     return JSONResponse(content=_safe_json(data), headers={"x-request-id": request_id})
 
 
-async def _relay(upstream: httpx.Response):
-    """Send each upstream chunk to the client the moment it arrives."""
+async def _relay(upstream: httpx.Response, fields: dict, start: float, upstream_ms: float):
+    """Send each upstream chunk to the client the moment it arrives, and log how it ended."""
+    bytes_out = 0
+    first_byte_ms = None
+    outcome = "ok"
     try:
         async for chunk in upstream.aiter_raw():
+            if first_byte_ms is None:
+                first_byte_ms = ms_since(start)
+            bytes_out += len(chunk)
             yield chunk
     except httpx.ReadTimeout:
-        # The first byte is already sent, so we cannot retry or change the status code.
-        # The honest option: send an error event, then end the stream.
-        err = {"error": {"message": "Upstream stalled mid-stream", "type": "upstream_timeout"}}
-        yield f"data: {json.dumps(err)}\n\n".encode()
+        # The first byte is already sent: we cannot retry or change the status code.
+        outcome = "upstream_stalled"
+        yield _sse_error("Upstream stalled mid-stream", "upstream_timeout")
+    except httpx.TransportError:
+        outcome = "upstream_dropped"
+        yield _sse_error("Upstream connection dropped mid-stream", "upstream_error")
+    except (GeneratorExit, anyio.get_cancelled_exc_class()):
+        outcome = "client_disconnected"
+        raise
     finally:
-        # Runs on normal end, on error, and when the client disconnects.
-        await upstream.aclose()
+        # Close the upstream connection no matter how we got here. "shield" stops a
+        # cancellation from interrupting the close itself.
+        with anyio.CancelScope(shield=True):
+            await upstream.aclose()
+        log_event("request_done", **fields, status=200, outcome=outcome, upstream_ms=upstream_ms,
+                  first_byte_ms=first_byte_ms, bytes_out=bytes_out, total_ms=ms_since(start))
+
+
+def _sse_error(message: str, err_type: str) -> bytes:
+    return f"data: {json.dumps({'error': {'message': message, 'type': err_type}})}\n\n".encode()
 
 
 def _safe_json(raw: bytes):
