@@ -8,7 +8,10 @@ import asyncio
 
 import pytest
 import redis.asyncio as aioredis
-from testcontainers.redis import RedisContainer
+try:
+    from testcontainers.community.redis import RedisContainer  # newer testcontainers
+except ImportError:
+    from testcontainers.redis import RedisContainer  # older testcontainers
 
 from gateway.ratelimit import RateLimiter
 
