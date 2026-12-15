@@ -33,3 +33,13 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 ## D-05 · Testing approach · 2026-12-13
 **Decision:** run the gateway and the mock in memory with httpx.ASGITransport.
 **Why:** 8 tests run in 0.1 s with no ports, Ollama or Docker; Testcontainers will be added once Redis is involved.
+
+## D-06 · API keys · 2026-12-14
+**Decision:** store only a SHA-256 hash of each key; show the key once at creation.
+**Why:** keys are long random strings, so a fast hash is safe and cheap per request; a database leak does not leak usable keys.
+
+## D-07 · Request rate limit · 2026-12-14
+**Decision:** token bucket per key in Redis, updated by one Lua script; capacity = requests per minute, refill = rpm / 60 per second.
+**Measured:** 20 simultaneous requests across 2 gateway instances on a 10 rpm key → exactly 10 × 200 and 10 × 429.
+**Measured:** 50 concurrent takes on a bucket of 10 against real Redis (Testcontainers) → exactly 10 allowed.
+**Redis down:** fail open by default for the request limit (`RATE_LIMIT_FAIL_MODE=open`); a short outage should not take the gateway down. Revisit for the token budget, where overspending costs money.
