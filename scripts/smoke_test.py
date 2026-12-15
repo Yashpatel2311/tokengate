@@ -1,6 +1,7 @@
-"""Day 1 check: the real OpenAI SDK talks to TokenGate instead of OpenAI.
+"""Check that the real OpenAI SDK talks to TokenGate instead of OpenAI.
 
-Run (with the gateway running on :8080):  python scripts/smoke_test.py
+Run (with the gateway running on :8080):
+  TOKENGATE_API_KEY=tg_... python scripts/smoke_test.py
 """
 
 import os
@@ -9,7 +10,11 @@ import time
 from openai import OpenAI
 
 MODEL = os.getenv("MODEL", "llama3.2:1b")
-client = OpenAI(base_url="http://localhost:8080/v1", api_key="anything-for-now")
+API_KEY = os.environ.get("TOKENGATE_API_KEY")
+if not API_KEY:
+    raise SystemExit("Set TOKENGATE_API_KEY first (create one with scripts/create_key.py)")
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key=API_KEY)
 
 print("1) Non-streaming call")
 resp = client.chat.completions.create(
