@@ -20,6 +20,10 @@ pytestmark = pytest.mark.anyio
 URL = "/v1/chat/completions"
 MSG = [{"role": "user", "content": "hi"}]
 GOOD_KEY = "tg_test_key"
+TPM = 1000  # the test key's token budget per minute
+
+# What the gateway reserves for MSG: estimate_prompt_tokens(MSG) = 2 // 4 + 4 * 1 + 3 = 7
+PROMPT_ESTIMATE = 7
 
 
 class FakeKeyStore:
@@ -30,21 +34,32 @@ class FakeKeyStore:
         if self.down:
             raise KeyStoreUnavailable("database down")
         if raw_key == GOOD_KEY:
-            return ApiKey(id=1, name="test-app", requests_per_minute=60)
+            return ApiKey(id=1, name="test-app", requests_per_minute=60, tokens_per_minute=TPM)
         return None
 
 
 class FakeLimiter:
-    def __init__(self, allowed: bool = True, down: bool = False):
-        self.allowed = allowed
+    """Records every call. `deny` = bucket prefix that should be refused, e.g. 'rl:tok:'."""
+
+    def __init__(self, deny: str | None = None, down: bool = False):
+        self.deny = deny
         self.down = down
+        self.takes = []    # (bucket, cost)
+        self.adjusts = []  # (bucket, delta)
 
     async def take(self, bucket, capacity, refill_per_sec, cost=1):
         if self.down:
             raise LimiterUnavailable("redis down")
-        if self.allowed:
-            return Decision(allowed=True, remaining=59, retry_after=0)
-        return Decision(allowed=False, remaining=0, retry_after=2.5)
+        self.takes.append((bucket, cost))
+        if self.deny and bucket.startswith(self.deny):
+            return Decision(allowed=False, remaining=0, retry_after=2.5)
+        return Decision(allowed=True, remaining=capacity - cost, retry_after=0)
+
+    async def adjust(self, bucket, capacity, refill_per_sec, delta):
+        if self.down:
+            raise LimiterUnavailable("redis down")
+        self.adjusts.append((bucket, delta))
+        return 0.0
 
 
 @pytest.fixture
@@ -64,6 +79,10 @@ async def client(monkeypatch):
     ) as c:
         yield c
     await upstream.aclose()
+
+
+def sse_events(text: str) -> list[str]:
+    return [e for e in text.split("\n\n") if e.strip()]
 
 
 # --- basics ------------------------------------------------------------------
@@ -103,7 +122,7 @@ async def test_streaming_answer_passes_through(client):
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/event-stream")
 
-    events = [e for e in r.text.split("\n\n") if e.strip()]
+    events = sse_events(r.text)
     assert events[-1] == "data: [DONE]"
 
     chunks = [json.loads(e[len("data: "):]) for e in events[:-1]]
@@ -154,10 +173,10 @@ async def test_key_store_down_returns_503(client):
     assert r.status_code == 503
 
 
-# --- rate limiting ------------------------------------------------------------
+# --- request rate limit ---------------------------------------------------------
 
 async def test_rate_limited_key_gets_429_with_retry_after(client):
-    gateway_app.state.limiter = FakeLimiter(allowed=False)
+    gateway_app.state.limiter = FakeLimiter(deny="rl:req:")
     r = await client.post(URL, json={"model": "mock", "messages": MSG})
     assert r.status_code == 429
     assert r.json()["error"]["type"] == "rate_limit_error"
@@ -165,8 +184,9 @@ async def test_rate_limited_key_gets_429_with_retry_after(client):
     assert r.headers["x-ratelimit-remaining-requests"] == "0"
 
 
-async def test_redis_down_fail_open_lets_request_through(client, monkeypatch):
+async def test_redis_down_both_fail_open_lets_request_through(client, monkeypatch):
     monkeypatch.setattr(gateway_main, "RATE_LIMIT_FAIL_MODE", "open")
+    monkeypatch.setattr(gateway_main, "TOKEN_BUDGET_FAIL_MODE", "open")
     gateway_app.state.limiter = FakeLimiter(down=True)
     r = await client.post(URL, json={"model": "mock", "messages": MSG, "max_tokens": 1})
     assert r.status_code == 200
@@ -177,3 +197,74 @@ async def test_redis_down_fail_closed_returns_503(client, monkeypatch):
     gateway_app.state.limiter = FakeLimiter(down=True)
     r = await client.post(URL, json={"model": "mock", "messages": MSG})
     assert r.status_code == 503
+
+
+# --- token budget ---------------------------------------------------------------
+
+async def test_token_budget_reserves_then_refunds_unused_tokens(client):
+    limiter = FakeLimiter()
+    gateway_app.state.limiter = limiter
+    r = await client.post(URL, json={"model": "mock", "messages": MSG, "max_tokens": 3})
+    assert r.status_code == 200
+
+    reserved = PROMPT_ESTIMATE + 3                 # 10
+    actual = r.json()["usage"]["total_tokens"]     # mock: 1 prompt + 3 completion = 4
+    assert ("rl:tok:1", reserved) in limiter.takes
+    assert limiter.adjusts == [("rl:tok:1", actual - reserved)]  # -6 = refund 6
+
+
+async def test_default_max_tokens_is_added_when_missing(client):
+    limiter = FakeLimiter()
+    gateway_app.state.limiter = limiter
+    r = await client.post(URL, json={"model": "mock", "messages": MSG})
+    assert r.status_code == 200
+    assert ("rl:tok:1", PROMPT_ESTIMATE + gateway_main.DEFAULT_MAX_TOKENS) in limiter.takes
+
+
+async def test_stream_settles_with_provider_usage_and_hides_usage_chunk(client):
+    limiter = FakeLimiter()
+    gateway_app.state.limiter = limiter
+    r = await client.post(URL, json={"model": "mock", "messages": MSG, "stream": True, "max_tokens": 4})
+    assert r.status_code == 200
+
+    # The client did not ask for usage, so the usage chunk must not reach it.
+    assert '"usage"' not in r.text
+    # But the gateway used it: mock usage = 1 prompt + 4 completion = 5, reserved 7 + 4 = 11.
+    assert limiter.adjusts == [("rl:tok:1", 5 - 11)]
+
+
+async def test_stream_keeps_usage_chunk_when_client_asks_for_it(client):
+    r = await client.post(URL, json={"model": "mock", "messages": MSG, "stream": True, "max_tokens": 4,
+                                     "stream_options": {"include_usage": True}})
+    usage_events = [e for e in sse_events(r.text) if '"usage"' in e]
+    assert len(usage_events) == 1
+
+
+async def test_token_budget_exceeded_returns_429(client):
+    gateway_app.state.limiter = FakeLimiter(deny="rl:tok:")
+    r = await client.post(URL, json={"model": "mock", "messages": MSG, "max_tokens": 5})
+    assert r.status_code == 429
+    assert r.headers["x-ratelimit-remaining-tokens"] == "0"
+    assert r.headers["retry-after"] == "3"
+
+
+async def test_request_bigger_than_whole_budget_returns_400(client):
+    r = await client.post(URL, json={"model": "mock", "messages": MSG, "max_tokens": TPM + 1})
+    assert r.status_code == 400
+    assert "Lower max_tokens" in r.json()["error"]["message"]
+
+
+async def test_upstream_error_refunds_the_whole_reservation(client):
+    limiter = FakeLimiter()
+    gateway_app.state.limiter = limiter
+    r = await client.post(URL, json={"model": "mock-500", "messages": MSG, "max_tokens": 5})
+    assert r.status_code == 500
+    assert limiter.adjusts == [("rl:tok:1", -(PROMPT_ESTIMATE + 5))]
+
+
+async def test_token_budget_fails_closed_by_default(client, monkeypatch):
+    monkeypatch.setattr(gateway_main, "RATE_LIMIT_FAIL_MODE", "open")
+    gateway_app.state.limiter = FakeLimiter(down=True)
+    r = await client.post(URL, json={"model": "mock", "messages": MSG, "max_tokens": 1})
+    assert r.status_code == 503
+    assert "Token budget" in r.json()["error"]["message"]

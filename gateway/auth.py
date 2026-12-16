@@ -15,6 +15,7 @@ class ApiKey:
     id: int
     name: str
     requests_per_minute: int
+    tokens_per_minute: int
 
 
 def hash_key(raw_key: str) -> str:
@@ -29,7 +30,7 @@ class PostgresKeyStore:
     async def lookup(self, raw_key: str) -> ApiKey | None:
         try:
             row = await self._pool.fetchrow(
-                "SELECT id, name, requests_per_minute FROM api_keys "
+                "SELECT id, name, requests_per_minute, tokens_per_minute FROM api_keys "
                 "WHERE key_hash = $1 AND revoked_at IS NULL",
                 hash_key(raw_key),
             )
@@ -37,4 +38,9 @@ class PostgresKeyStore:
             raise KeyStoreUnavailable(str(exc)) from exc
         if row is None:
             return None
-        return ApiKey(id=row["id"], name=row["name"], requests_per_minute=row["requests_per_minute"])
+        return ApiKey(
+            id=row["id"],
+            name=row["name"],
+            requests_per_minute=row["requests_per_minute"],
+            tokens_per_minute=row["tokens_per_minute"],
+        )
