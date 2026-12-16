@@ -8,6 +8,7 @@ import asyncio
 
 import pytest
 import redis.asyncio as aioredis
+
 try:
     from testcontainers.community.redis import RedisContainer  # newer testcontainers
 except ImportError:
@@ -62,3 +63,31 @@ async def test_concurrent_requests_never_exceed_capacity(limiter):
         *[limiter.take("k5", capacity=10, refill_per_sec=ALMOST_NO_REFILL) for _ in range(50)]
     )
     assert sum(d.allowed for d in decisions) == 10
+
+
+# --- token budget: reserve, then adjust ------------------------------------------
+
+async def test_big_reservation_uses_cost(limiter):
+    first = await limiter.take("t1", capacity=1000, refill_per_sec=ALMOST_NO_REFILL, cost=600)
+    second = await limiter.take("t1", capacity=1000, refill_per_sec=ALMOST_NO_REFILL, cost=600)
+    assert first.allowed and round(first.remaining) == 400
+    assert not second.allowed  # only 400 left, 600 needed
+
+
+async def test_refund_gives_unused_tokens_back(limiter):
+    await limiter.take("t2", capacity=1000, refill_per_sec=ALMOST_NO_REFILL, cost=600)  # reserve 600
+    left = await limiter.adjust("t2", capacity=1000, refill_per_sec=ALMOST_NO_REFILL, delta=-450)  # used 150
+    assert round(left) == 850
+    assert (await limiter.take("t2", capacity=1000, refill_per_sec=ALMOST_NO_REFILL, cost=600)).allowed
+
+
+async def test_refund_never_goes_above_capacity(limiter):
+    left = await limiter.adjust("t3", capacity=1000, refill_per_sec=ALMOST_NO_REFILL, delta=-5000)
+    assert round(left) == 1000
+
+
+async def test_extra_charge_can_go_below_zero(limiter):
+    await limiter.take("t4", capacity=100, refill_per_sec=ALMOST_NO_REFILL, cost=100)
+    left = await limiter.adjust("t4", capacity=100, refill_per_sec=ALMOST_NO_REFILL, delta=30)  # used 30 more
+    assert round(left) == -30
+    assert not (await limiter.take("t4", capacity=100, refill_per_sec=ALMOST_NO_REFILL, cost=1)).allowed
