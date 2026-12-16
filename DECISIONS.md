@@ -43,3 +43,12 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **Measured:** 20 simultaneous requests across 2 gateway instances on a 10 rpm key → exactly 10 × 200 and 10 × 429.
 **Measured:** 50 concurrent takes on a bucket of 10 against real Redis (Testcontainers) → exactly 10 allowed.
 **Redis down:** fail open by default for the request limit (`RATE_LIMIT_FAIL_MODE=open`); a short outage should not take the gateway down. Revisit for the token budget, where overspending costs money.
+
+## D-08 · Token budget · 2026-12-15
+**Decision:** a second token bucket per key (tokens per minute). Before the call, reserve prompt estimate (chars/4) + max_tokens; after the call, refund or charge the difference using the provider's usage numbers.
+**Defaults:** if the client sends no max_tokens, the gateway sets 512 so every request has a known worst case. A request whose worst case exceeds the whole budget gets 400, not 429, because waiting would never help.
+**Streams:** the gateway adds stream_options.include_usage to read real usage, and hides that extra chunk from clients that did not ask for it. Falls back to a chars/4 estimate if usage is missing.
+**Redis down:** token budget fails closed (503); overspending costs money. The request limit still fails open.
+**Measured (mock, 300 tpm key):** reserved 257, used 251, refunded 6; the next request got 429 with retry-after 37 s.
+**Measured (Ollama llama3.2:1b):** Ollama sends usage in streams (usage_source = provider). Smoke test with no max_tokens: reserved 524-529, used 39-74, about 90% refunded.
+**Trade-off:** a large default max_tokens is safe but holds budget while requests run, so fewer requests fit at once. Clients should send a realistic max_tokens.
