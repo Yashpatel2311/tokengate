@@ -3,11 +3,14 @@
 Run:  uvicorn mock_upstream.server:app --port 9000
 
 The model name picks the behaviour:
-  mock        normal answer (streaming or not)
-  mock-slow   waits MOCK_SLOW_SECONDS before answering
-  mock-429    "too many requests"
-  mock-500    server error
-  mock-drop   streams 5 chunks, then cuts the connection
+  mock             normal answer (streaming or not)
+  mock-slow        waits MOCK_SLOW_SECONDS before answering at all
+  mock-slow-first  answers at once, but the first chunk comes after MOCK_SLOW_SECONDS
+  mock-flaky       fails with 503 the first MOCK_FLAKY_FAILURES times for a request id, then works
+  mock-400         "bad request" (a failure that retrying cannot fix)
+  mock-429         "too many requests"
+  mock-500         server error
+  mock-drop        streams 5 chunks, then cuts the connection
 
 max_tokens = how many chunks to stream (default 20).
 MOCK_CHUNK_DELAY_MS = pause between chunks (default 50 ms).
@@ -26,7 +29,11 @@ from starlette.requests import ClientDisconnect
 
 CHUNK_DELAY = float(os.getenv("MOCK_CHUNK_DELAY_MS", "50")) / 1000
 SLOW_SECONDS = float(os.getenv("MOCK_SLOW_SECONDS", "10"))
+FLAKY_FAILURES = int(os.getenv("MOCK_FLAKY_FAILURES", "2"))
 WORDS = ["Hello", " from", " the", " mock", " upstream", "."]
+
+CALLS: list[str] = []          # model of every call, so tests can count attempts
+ATTEMPTS: dict[str, int] = {}  # request id -> calls so far (for mock-flaky)
 
 app = FastAPI(title="Mock upstream")
 
@@ -60,26 +67,38 @@ def _sse(obj) -> bytes:
     return f"data: {json.dumps(obj)}\n\n".encode()
 
 
+def _error(status: int, message: str, err_type: str, headers: dict | None = None) -> JSONResponse:
+    return JSONResponse(
+        status_code=status,
+        content={"error": {"message": message, "type": err_type, "code": None}},
+        headers=headers,
+    )
+
+
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
     body = await request.json()
     model = body.get("model", "mock")
+    request_id = request.headers.get("x-request-id", "none")
+    CALLS.append(model)
     n = int(body.get("max_tokens") or 20)
     stream = body.get("stream") is True
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
     prompt_tokens = sum(len(str(m.get("content", "")).split()) for m in body.get("messages", []))
 
+    if model == "mock-flaky":
+        ATTEMPTS[request_id] = ATTEMPTS.get(request_id, 0) + 1
+        attempt = ATTEMPTS[request_id]
+        if attempt <= FLAKY_FAILURES:
+            print(f"[mock] mock-flaky attempt {attempt} for {request_id}: failing with 503", flush=True)
+            return _error(503, f"Mock flaky failure (attempt {attempt})", "server_error")
+        print(f"[mock] mock-flaky attempt {attempt} for {request_id}: succeeding", flush=True)
+    if model == "mock-400":
+        return _error(400, "Mock bad request", "invalid_request_error")
     if model == "mock-429":
-        return JSONResponse(
-            status_code=429,
-            content={"error": {"message": "Mock rate limit", "type": "rate_limit_error", "code": None}},
-            headers={"retry-after": "1"},
-        )
+        return _error(429, "Mock rate limit", "rate_limit_error", {"retry-after": "1"})
     if model == "mock-500":
-        return JSONResponse(
-            status_code=500,
-            content={"error": {"message": "Mock server error", "type": "server_error", "code": None}},
-        )
+        return _error(500, "Mock server error", "server_error")
     if model == "mock-slow":
         await asyncio.sleep(SLOW_SECONDS)
 
@@ -108,6 +127,9 @@ async def chat(request: Request):
 async def _stream(cid, model, created, n, include_usage, prompt_tokens):
     sent = 0
     try:
+        if model == "mock-slow-first":
+            print(f"[mock] {cid} waiting {SLOW_SECONDS}s before the first chunk", flush=True)
+            await asyncio.sleep(SLOW_SECONDS)
         for i in range(n):
             if model == "mock-drop" and i == 5:
                 print(f"[mock] {cid} dropping the connection on purpose after {sent} chunks", flush=True)
