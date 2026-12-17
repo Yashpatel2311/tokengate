@@ -52,3 +52,11 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **Measured (mock, 300 tpm key):** reserved 257, used 251, refunded 6; the next request got 429 with retry-after 37 s.
 **Measured (Ollama llama3.2:1b):** Ollama sends usage in streams (usage_source = provider). Smoke test with no max_tokens: reserved 524-529, used 39-74, about 90% refunded.
 **Trade-off:** a large default max_tokens is safe but holds budget while requests run, so fewer requests fit at once. Clients should send a realistic max_tokens.
+
+## D-09 · Timeouts and retries · 2026-12-16
+**Decision:** retry only before the first byte reaches the client. For streams, the gateway waits for the first real event before sending 200, so a slow or broken start is still retryable.
+**What is retried:** 429, 500, 502, 503, 504, connection errors and timeouts. Never 400/401/404. A Retry-After longer than 2 s is not retried inside the request; the 429 goes back to the client.
+**How:** at most 2 retries, full jitter backoff (random wait in 0–0.2 s, then 0–0.4 s, capped at 2 s).
+**Retry budget:** per instance, in memory; each request earns 0.1 retry, so retries stay near 10% of traffic and cannot multiply load during an outage. Kept out of Redis so it still works when Redis is down.
+**Timeouts:** connect 5 s, first token 10 s, gap between chunks 30 s, whole answer 120 s.
+**Measured (mock):** mock-flaky → 200 in 0.23 s after 3 attempts (waits 143 ms, 41 ms). mock-400 → 1 attempt. mock-slow-first with a 2 s first-token timeout → 504 in 6.3 s after 3 attempts; the client never saw a half answer.
