@@ -24,6 +24,7 @@ from starlette.requests import ClientDisconnect
 from gateway.auth import ApiKey, KeyStoreUnavailable, PostgresKeyStore
 from gateway.log import log_event
 from gateway.ratelimit import LimiterUnavailable, RateLimiter
+from gateway.retry import RETRYABLE_STATUS, RetryBudget, backoff_delay, parse_retry_after
 from gateway.tokens import StreamStats, estimate_prompt_tokens, usage_total
 
 UPSTREAM_BASE_URL = os.getenv("UPSTREAM_BASE_URL", "http://localhost:11434/v1")
@@ -36,8 +37,18 @@ TOKEN_BUDGET_FAIL_MODE = os.getenv("TOKEN_BUDGET_FAIL_MODE", "closed")  # tokens
 # Used when the client does not send max_tokens, so every request has a known worst case.
 DEFAULT_MAX_TOKENS = int(os.getenv("DEFAULT_MAX_TOKENS", "512"))
 
-# Separate timeouts. "read" is the max gap between two chunks, not the total time.
-TIMEOUT = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)
+# Three timeouts, because a stream fails in different ways at different moments:
+CONNECT_TIMEOUT = float(os.getenv("CONNECT_TIMEOUT_S", "5"))          # reach the provider at all
+FIRST_TOKEN_TIMEOUT = float(os.getenv("FIRST_TOKEN_TIMEOUT_S", "10"))  # stream: first event must arrive by then
+TOTAL_TIMEOUT = float(os.getenv("TOTAL_TIMEOUT_S", "120"))             # whole answer, stream or not
+CHUNK_GAP_TIMEOUT = float(os.getenv("CHUNK_GAP_TIMEOUT_S", "30"))      # max silence between two chunks
+# Retries happen only before the first byte reaches the client.
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", "2"))            # so at most 3 attempts in total
+BACKOFF_BASE = float(os.getenv("BACKOFF_BASE_S", "0.2"))    # waits: up to 0.2 s, then up to 0.4 s, ...
+BACKOFF_CAP = float(os.getenv("BACKOFF_CAP_S", "2"))        # ...never more than 2 s
+RETRY_BUDGET_RATIO = float(os.getenv("RETRY_BUDGET_RATIO", "0.1"))  # retries <= 10% of requests
+
+TIMEOUT = httpx.Timeout(connect=CONNECT_TIMEOUT, read=CHUNK_GAP_TIMEOUT, write=10.0, pool=5.0)
 
 
 @asynccontextmanager
@@ -48,8 +59,10 @@ async def lifespan(app: FastAPI):
     redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
     app.state.keys = PostgresKeyStore(db_pool)
     app.state.limiter = RateLimiter(redis_client)
+    app.state.retry_budget = RetryBudget(ratio=RETRY_BUDGET_RATIO)
     log_event("startup", upstream=UPSTREAM_BASE_URL, rate_limit_fail_mode=RATE_LIMIT_FAIL_MODE,
-              token_budget_fail_mode=TOKEN_BUDGET_FAIL_MODE, default_max_tokens=DEFAULT_MAX_TOKENS)
+              token_budget_fail_mode=TOKEN_BUDGET_FAIL_MODE, default_max_tokens=DEFAULT_MAX_TOKENS,
+              max_retries=MAX_RETRIES, first_token_timeout_s=FIRST_TOKEN_TIMEOUT, total_timeout_s=TOTAL_TIMEOUT)
     yield
     await app.state.http.aclose()
     await redis_client.aclose()
@@ -88,6 +101,34 @@ class Reservation:
     @property
     def bucket(self) -> str:
         return f"rl:tok:{self.key.id}"
+
+
+@dataclass
+class StreamStart:
+    """A stream that already produced its first visible event, so it is safe to commit to 200."""
+    upstream: httpx.Response
+    chunks: object          # the upstream's raw byte iterator, already partly read
+    buffer: bytes           # bytes read after the first event, not yet a complete event
+    first: bytes            # the first event(s) to send to the client
+    stats: StreamStats
+
+
+class UpstreamFailure(Exception):
+    """One attempt failed before anything was sent to the client."""
+
+    def __init__(self, outcome: str, status: int, message: str, err_type: str,
+                 retry_after: float | None = None, body=None):
+        super().__init__(message)
+        self.outcome = outcome
+        self.status = status
+        self.message = message
+        self.err_type = err_type
+        self.retry_after = retry_after
+        self.body = body  # the provider's own error body, passed through if we give up
+
+    @property
+    def retryable(self) -> bool:
+        return self.status in RETRYABLE_STATUS
 
 
 def get_request_id(request: Request) -> str:
@@ -251,52 +292,49 @@ async def chat_completions(request: Request):
     out_headers = {"x-request-id": request_id, **rl_headers}
 
     # Streams: ask the provider for real usage numbers in a final chunk.
-    stats = None
+    client_wants_usage = False
     if stream:
         options = body.get("stream_options") or {}
-        stats = StreamStats(client_wants_usage=bool(options.get("include_usage")))
+        client_wants_usage = bool(options.get("include_usage"))
         body["stream_options"] = {**options, "include_usage": True}
 
-    # 5) Call the upstream --------------------------------------------------------
+    # 5) Call the upstream, retrying failures that happen before the first byte -------
     http: httpx.AsyncClient = request.app.state.http
+    budget: RetryBudget = request.app.state.retry_budget
+    budget.on_request()
     # Never forward the caller's key upstream: the gateway uses its own provider key.
     headers = {"Authorization": f"Bearer {UPSTREAM_API_KEY}", "x-request-id": request_id}
-    upstream_req = http.build_request("POST", "/chat/completions", json=body, headers=headers)
 
-    # Open the upstream connection BEFORE we send anything to the client.
-    # Until the first byte goes out we can still return a clean error (later: retry).
-    try:
-        upstream = await http.send(upstream_req, stream=True)
-    except httpx.ConnectError:
-        await settle(limiter, res, 0, fields, "not_called")
-        log_event("request_done", **fields, status=502, outcome="upstream_unreachable", total_ms=ms_since(start))
-        return openai_error(502, "Upstream is unreachable (is Ollama running?)", "upstream_error",
-                            request_id, rl_headers)
-    except httpx.TimeoutException:
-        await settle(limiter, res, 0, fields, "not_called")
-        log_event("request_done", **fields, status=504, outcome="upstream_timeout", total_ms=ms_since(start))
-        return openai_error(504, "Upstream timed out before responding", "upstream_timeout",
-                            request_id, rl_headers)
-    except httpx.TransportError:
-        await settle(limiter, res, 0, fields, "not_called")
-        log_event("request_done", **fields, status=502, outcome="upstream_transport_error",
-                  total_ms=ms_since(start))
-        return openai_error(502, "Upstream connection failed", "upstream_error", request_id, rl_headers)
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            result = await _attempt(http, body, headers, stream, client_wants_usage)
+            break
+        except UpstreamFailure as fail:
+            delay = None
+            if fail.retryable and attempt <= MAX_RETRIES:
+                delay = backoff_delay(attempt, BACKOFF_BASE, BACKOFF_CAP, fail.retry_after)
+            if delay is not None:
+                if budget.try_spend():
+                    log_event("upstream_retry", **fields, attempt=attempt, reason=fail.outcome,
+                              status=fail.status, wait_ms=round(delay * 1000, 1))
+                    await anyio.sleep(delay)
+                    continue
+                log_event("retry_budget_exhausted", **fields, attempt=attempt, reason=fail.outcome)
+            # Give up: nothing was generated for the client, so refund the whole reservation.
+            await settle(limiter, res, 0, fields, "upstream_failed")
+            log_event("request_done", **fields, status=fail.status, outcome=fail.outcome,
+                      attempts=attempt, total_ms=ms_since(start))
+            if fail.body is not None:  # the provider's own error, passed through unchanged
+                return JSONResponse(status_code=fail.status, content=fail.body, headers=out_headers)
+            return openai_error(fail.status, fail.message, fail.err_type, request_id, rl_headers)
 
     upstream_ms = ms_since(start)
 
-    if upstream.status_code >= 400:
-        # Upstream said no (bad model, 429, 500...). Nothing was generated: refund everything.
-        error_body = await upstream.aread()
-        await upstream.aclose()
-        await settle(limiter, res, 0, fields, "upstream_error")
-        log_event("request_done", **fields, status=upstream.status_code, outcome="upstream_error",
-                  upstream_ms=upstream_ms, total_ms=ms_since(start))
-        return JSONResponse(status_code=upstream.status_code, content=_safe_json(error_body), headers=out_headers)
-
     if stream:
         return ClosingStreamingResponse(
-            _relay(upstream, fields, start, upstream_ms, stats, limiter, res, prompt_estimate),
+            _relay(result, fields, start, upstream_ms, limiter, res, prompt_estimate, attempt),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -305,42 +343,130 @@ async def chat_completions(request: Request):
             },
         )
 
-    # Non-streaming: read the whole answer, then settle with the real usage.
-    data = _safe_json(await upstream.aread())
-    await upstream.aclose()
+    # Non-streaming: we already have the whole answer. Settle with the real usage.
+    data = result
     actual = usage_total(data.get("usage")) if isinstance(data, dict) else None
     source = "provider"
     if actual is None:
         actual, source = prompt_estimate + _estimate_answer_tokens(data), "estimated"
     await settle(limiter, res, actual, fields, source)
-    log_event("request_done", **fields, status=200, outcome="ok", upstream_ms=upstream_ms, total_ms=ms_since(start))
+    log_event("request_done", **fields, status=200, outcome="ok", attempts=attempt,
+              upstream_ms=upstream_ms, total_ms=ms_since(start))
     return JSONResponse(content=data, headers=out_headers)
 
 
-async def _relay(upstream: httpx.Response, fields: dict, start: float, upstream_ms: float,
-                 stats: StreamStats, limiter, res: Reservation | None, prompt_estimate: int):
-    """Forward each SSE event as soon as it is complete, read usage from it, and settle at the end."""
-    buffer = b""
+async def _close_quietly(upstream: httpx.Response | None) -> None:
+    if upstream is not None:
+        with anyio.CancelScope(shield=True):
+            await upstream.aclose()
+
+
+async def _attempt(http: httpx.AsyncClient, body: dict, headers: dict, stream: bool, client_wants_usage: bool):
+    """One call to the upstream.
+
+    Non-stream: returns the parsed JSON answer.
+    Stream: returns a StreamStart once the FIRST visible event has arrived. Only then does
+    the caller send 200 to the client, so every failure up to that point can be retried.
+    Raises UpstreamFailure for anything that went wrong before that moment.
+    """
+    upstream = None
+    try:
+        # One app-level clock for "until the client can get its first byte".
+        with anyio.fail_after(FIRST_TOKEN_TIMEOUT if stream else TOTAL_TIMEOUT):
+            request = http.build_request("POST", "/chat/completions", json=body, headers=headers)
+            upstream = await http.send(request, stream=True)
+
+            if upstream.status_code >= 400:
+                raw = await upstream.aread()
+                await upstream.aclose()
+                raise UpstreamFailure(
+                    "upstream_error", upstream.status_code, f"Upstream returned {upstream.status_code}",
+                    "upstream_error", retry_after=parse_retry_after(upstream.headers.get("retry-after")),
+                    body=_safe_json(raw),
+                )
+
+            if not stream:
+                raw = await upstream.aread()
+                await upstream.aclose()
+                return _safe_json(raw)
+
+            stats = StreamStats(client_wants_usage=client_wants_usage)
+            chunks = upstream.aiter_raw()
+            buffer, first = b"", b""
+            while not first:
+                try:
+                    chunk = await chunks.__anext__()
+                except StopAsyncIteration:
+                    if buffer.strip():
+                        first, buffer = buffer, b""
+                        break
+                    raise UpstreamFailure("upstream_empty_stream", 502,
+                                          "Upstream closed the stream before sending anything", "upstream_error")
+                buffer += chunk
+                while b"\n\n" in buffer:
+                    event, buffer = buffer.split(b"\n\n", 1)
+                    out = stats.inspect(event)
+                    if out is not None:
+                        first += out
+            return StreamStart(upstream=upstream, chunks=chunks, buffer=buffer, first=first, stats=stats)
+
+    except UpstreamFailure:
+        await _close_quietly(upstream)
+        raise
+    except TimeoutError:
+        await _close_quietly(upstream)
+        limit = FIRST_TOKEN_TIMEOUT if stream else TOTAL_TIMEOUT
+        what = "start answering" if stream else "finish answering"
+        raise UpstreamFailure("upstream_timeout", 504, f"Upstream did not {what} within {limit:g}s",
+                              "upstream_timeout") from None
+    except httpx.ConnectError:
+        await _close_quietly(upstream)
+        raise UpstreamFailure("upstream_unreachable", 502, "Upstream is unreachable (is Ollama running?)",
+                              "upstream_error") from None
+    except httpx.TimeoutException:
+        await _close_quietly(upstream)
+        raise UpstreamFailure("upstream_timeout", 504, "Upstream timed out", "upstream_timeout") from None
+    except httpx.TransportError:
+        await _close_quietly(upstream)
+        raise UpstreamFailure("upstream_transport_error", 502, "Upstream connection failed",
+                              "upstream_error") from None
+
+
+async def _relay(s: StreamStart, fields: dict, start: float, upstream_ms: float,
+                 limiter, res: Reservation | None, prompt_estimate: int, attempts: int):
+    """Send the first event, then forward each later SSE event as soon as it is complete."""
+    buffer = s.buffer
     bytes_out = 0
     first_byte_ms = None
     outcome = "ok"
+    deadline = start + TOTAL_TIMEOUT
     try:
-        async for chunk in upstream.aiter_raw():
-            buffer += chunk
-            # An SSE event ends with a blank line. Forward every complete event now.
-            while b"\n\n" in buffer:
-                event, buffer = buffer.split(b"\n\n", 1)
-                out = stats.inspect(event)
-                if out is None:
-                    continue
-                if first_byte_ms is None:
-                    first_byte_ms = ms_since(start)
+        first_byte_ms = ms_since(start)
+        bytes_out += len(s.first)
+        yield s.first
+        # From here on the client has a 200 and some text: no more retries are possible.
+        while b"\n\n" in buffer:  # complete events that arrived together with the first one
+            event, buffer = buffer.split(b"\n\n", 1)
+            out = s.stats.inspect(event)
+            if out is not None:
                 bytes_out += len(out)
                 yield out
-        if buffer.strip():
+        async for chunk in s.chunks:
+            buffer += chunk
+            while b"\n\n" in buffer:
+                event, buffer = buffer.split(b"\n\n", 1)
+                out = s.stats.inspect(event)
+                if out is None:
+                    continue
+                bytes_out += len(out)
+                yield out
+            if time.perf_counter() > deadline:
+                outcome = "total_timeout"
+                yield _sse_error(f"Answer took longer than {TOTAL_TIMEOUT:g}s", "upstream_timeout")
+                break
+        if outcome == "ok" and buffer.strip():
             yield buffer  # anything left that was not a complete event
     except httpx.ReadTimeout:
-        # The first byte is already sent: we cannot retry or change the status code.
         outcome = "upstream_stalled"
         yield _sse_error("Upstream stalled mid-stream", "upstream_timeout")
     except httpx.TransportError:
@@ -353,14 +479,15 @@ async def _relay(upstream: httpx.Response, fields: dict, start: float, upstream_
         # Close the upstream connection no matter how we got here. "shield" stops a
         # cancellation from interrupting the close itself.
         with anyio.CancelScope(shield=True):
-            await upstream.aclose()
-            actual = usage_total(stats.usage)
+            await s.upstream.aclose()
+            actual = usage_total(s.stats.usage)
             source = "provider"
             if actual is None:  # no usage chunk (provider doesn't send it, or the stream broke)
-                actual, source = prompt_estimate + stats.completion_chars // 4 + 1, "estimated"
+                actual, source = prompt_estimate + s.stats.completion_chars // 4 + 1, "estimated"
             await settle(limiter, res, actual, fields, source)
-        log_event("request_done", **fields, status=200, outcome=outcome, upstream_ms=upstream_ms,
-                  first_byte_ms=first_byte_ms, bytes_out=bytes_out, total_ms=ms_since(start))
+        log_event("request_done", **fields, status=200, outcome=outcome, attempts=attempts,
+                  upstream_ms=upstream_ms, first_byte_ms=first_byte_ms, bytes_out=bytes_out,
+                  total_ms=ms_since(start))
 
 
 def _estimate_answer_tokens(data) -> int:

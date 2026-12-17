@@ -14,6 +14,7 @@ from gateway import main as gateway_main
 from gateway.auth import ApiKey, KeyStoreUnavailable
 from gateway.main import app as gateway_app
 from gateway.ratelimit import Decision, LimiterUnavailable
+from gateway.retry import RetryBudget
 from mock_upstream import server as mock_server
 
 pytestmark = pytest.mark.anyio
@@ -65,6 +66,10 @@ class FakeLimiter:
 @pytest.fixture
 async def client(monkeypatch):
     monkeypatch.setattr(mock_server, "CHUNK_DELAY", 0)  # no waiting between chunks in tests
+    monkeypatch.setattr(gateway_main, "BACKOFF_BASE", 0)  # retry at once in tests
+    monkeypatch.setattr(gateway_main, "BACKOFF_CAP", 0.5)  # mock-429 says retry-after 1 s: too long, give up
+    mock_server.CALLS.clear()
+    mock_server.ATTEMPTS.clear()
     upstream = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=mock_server.app), base_url="http://mock/v1"
     )
@@ -72,6 +77,7 @@ async def client(monkeypatch):
     gateway_app.state.http = upstream
     gateway_app.state.keys = FakeKeyStore()
     gateway_app.state.limiter = FakeLimiter()
+    gateway_app.state.retry_budget = RetryBudget()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=gateway_app),
         base_url="http://gateway",
@@ -268,3 +274,69 @@ async def test_token_budget_fails_closed_by_default(client, monkeypatch):
     r = await client.post(URL, json={"model": "mock", "messages": MSG, "max_tokens": 1})
     assert r.status_code == 503
     assert "Token budget" in r.json()["error"]["message"]
+
+
+# --- retries ----------------------------------------------------------------------
+
+async def test_flaky_upstream_succeeds_on_third_attempt(client):
+    r = await client.post(URL, json={"model": "mock-flaky", "messages": MSG, "max_tokens": 3})
+    assert r.status_code == 200
+    assert r.json()["choices"][0]["message"]["content"] == "Hello from the"
+    assert mock_server.CALLS.count("mock-flaky") == 3  # 503, 503, then 200
+
+
+async def test_flaky_upstream_stream_succeeds_after_retries(client):
+    r = await client.post(URL, json={"model": "mock-flaky", "messages": MSG, "stream": True, "max_tokens": 4})
+    assert r.status_code == 200
+    assert sse_events(r.text)[-1] == "data: [DONE]"
+    assert mock_server.CALLS.count("mock-flaky") == 3
+
+
+async def test_server_error_is_retried_then_passed_through(client):
+    r = await client.post(URL, json={"model": "mock-500", "messages": MSG, "max_tokens": 3})
+    assert r.status_code == 500
+    assert mock_server.CALLS.count("mock-500") == 3  # 1 try + MAX_RETRIES (2)
+
+
+async def test_bad_request_is_never_retried(client):
+    r = await client.post(URL, json={"model": "mock-400", "messages": MSG, "max_tokens": 3})
+    assert r.status_code == 400
+    assert mock_server.CALLS.count("mock-400") == 1
+
+
+async def test_long_retry_after_is_not_retried(client):
+    # mock-429 asks for 1 s; our cap in tests is 0.5 s, so the 429 goes straight back.
+    r = await client.post(URL, json={"model": "mock-429", "messages": MSG, "max_tokens": 3})
+    assert r.status_code == 429
+    assert mock_server.CALLS.count("mock-429") == 1
+
+
+async def test_unreachable_upstream_is_retried(client):
+    calls = []
+
+    def refuse(request):
+        calls.append(1)
+        raise httpx.ConnectError("connection refused", request=request)
+
+    down = httpx.AsyncClient(transport=httpx.MockTransport(refuse), base_url="http://down/v1")
+    gateway_app.state.http = down
+    r = await client.post(URL, json={"model": "mock", "messages": MSG, "max_tokens": 3})
+    await down.aclose()
+    assert r.status_code == 502
+    assert len(calls) == 3
+
+
+async def test_slow_first_token_times_out_retries_then_504(client, monkeypatch):
+    monkeypatch.setattr(gateway_main, "FIRST_TOKEN_TIMEOUT", 0.05)
+    monkeypatch.setattr(mock_server, "SLOW_SECONDS", 0.5)
+    r = await client.post(URL, json={"model": "mock-slow-first", "messages": MSG, "stream": True, "max_tokens": 3})
+    assert r.status_code == 504
+    assert r.json()["error"]["type"] == "upstream_timeout"
+    assert mock_server.CALLS.count("mock-slow-first") == 3
+
+
+async def test_empty_retry_budget_means_no_retries(client):
+    gateway_app.state.retry_budget = RetryBudget(initial=0)
+    r = await client.post(URL, json={"model": "mock-500", "messages": MSG, "max_tokens": 3})
+    assert r.status_code == 500
+    assert mock_server.CALLS.count("mock-500") == 1
