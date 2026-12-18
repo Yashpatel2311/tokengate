@@ -60,3 +60,11 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **Retry budget:** per instance, in memory; each request earns 0.1 retry, so retries stay near 10% of traffic and cannot multiply load during an outage. Kept out of Redis so it still works when Redis is down.
 **Timeouts:** connect 5 s, first token 10 s, gap between chunks 30 s, whole answer 120 s.
 **Measured (mock):** mock-flaky → 200 in 0.23 s after 3 attempts (waits 143 ms, 41 ms). mock-400 → 1 attempt. mock-slow-first with a 2 s first-token timeout → 504 in 6.3 s after 3 attempts; the client never saw a half answer.
+
+## D-10 · Circuit breakers and failover · 2026-12-17
+**Decision:** one circuit breaker per provider, per gateway instance, in memory. Opens after 5 failures in a row, stays open 30 s, then lets one test request through (half-open): success closes it, failure opens it again.
+**Routes:** a model name can be a fallback chain ("chat" = Ollama then DeepSeek). Failing over to a different provider happens at once and does not use the retry budget; retrying the same provider uses jittered backoff and the budget. A 400 never fails over.
+**What counts as a failure:** 429, 5xx, timeouts, connection errors, and streams that break mid-answer. A 400 counts as a success (the provider is up).
+**Readiness:** /health/ready is 503 when Redis or Postgres is down or every provider's breaker is open.
+**Measured (two mocks, 15 s cooldown):** during an outage on the primary, 8 of 8 requests returned 200 from the backup; the primary received only 5 calls before its breaker opened, then none. After the outage ended and the cooldown passed, one test request closed the breaker and traffic returned to the primary.
+**Without a DeepSeek key:** the "chat" route has only Ollama, so an Ollama outage returns 502 after 3 attempts.
