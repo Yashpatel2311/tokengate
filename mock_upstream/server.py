@@ -12,6 +12,10 @@ The model name picks the behaviour:
   mock-500         server error
   mock-drop        streams 5 chunks, then cuts the connection
 
+Outage switch (to watch a circuit breaker open and close):
+  curl -X POST localhost:9000/admin/outage/on    every chat call now fails with 503
+  curl -X POST localhost:9000/admin/outage/off   back to normal
+
 max_tokens = how many chunks to stream (default 20).
 MOCK_CHUNK_DELAY_MS = pause between chunks (default 50 ms).
 """
@@ -34,6 +38,7 @@ WORDS = ["Hello", " from", " the", " mock", " upstream", "."]
 
 CALLS: list[str] = []          # model of every call, so tests can count attempts
 ATTEMPTS: dict[str, int] = {}  # request id -> calls so far (for mock-flaky)
+OUTAGE = {"on": False}         # flipped by /admin/outage/on and /off
 
 app = FastAPI(title="Mock upstream")
 
@@ -75,12 +80,23 @@ def _error(status: int, message: str, err_type: str, headers: dict | None = None
     )
 
 
+@app.post("/admin/outage/{state}")
+async def set_outage(state: str):
+    OUTAGE["on"] = state == "on"
+    print(f"[mock] outage is now {'ON: every call fails with 503' if OUTAGE['on'] else 'OFF'}", flush=True)
+    return {"outage": OUTAGE["on"]}
+
+
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
     body = await request.json()
     model = body.get("model", "mock")
     request_id = request.headers.get("x-request-id", "none")
     CALLS.append(model)
+
+    if OUTAGE["on"]:
+        print(f"[mock] outage: failing request {request_id} with 503", flush=True)
+        return _error(503, "Mock outage", "server_error")
     n = int(body.get("max_tokens") or 20)
     stream = body.get("stream") is True
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
