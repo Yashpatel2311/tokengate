@@ -11,84 +11,12 @@ import httpx
 import pytest
 
 from gateway import main as gateway_main
-from gateway.auth import ApiKey, KeyStoreUnavailable
 from gateway.main import app as gateway_app
-from gateway.ratelimit import Decision, LimiterUnavailable
 from gateway.retry import RetryBudget
+from helpers import MSG, PROMPT_ESTIMATE, TPM, URL, FakeKeyStore, FakeLimiter, sse_events
 from mock_upstream import server as mock_server
 
 pytestmark = pytest.mark.anyio
-URL = "/v1/chat/completions"
-MSG = [{"role": "user", "content": "hi"}]
-GOOD_KEY = "tg_test_key"
-TPM = 1000  # the test key's token budget per minute
-
-# What the gateway reserves for MSG: estimate_prompt_tokens(MSG) = 2 // 4 + 4 * 1 + 3 = 7
-PROMPT_ESTIMATE = 7
-
-
-class FakeKeyStore:
-    def __init__(self, down: bool = False):
-        self.down = down
-
-    async def lookup(self, raw_key):
-        if self.down:
-            raise KeyStoreUnavailable("database down")
-        if raw_key == GOOD_KEY:
-            return ApiKey(id=1, name="test-app", requests_per_minute=60, tokens_per_minute=TPM)
-        return None
-
-
-class FakeLimiter:
-    """Records every call. `deny` = bucket prefix that should be refused, e.g. 'rl:tok:'."""
-
-    def __init__(self, deny: str | None = None, down: bool = False):
-        self.deny = deny
-        self.down = down
-        self.takes = []    # (bucket, cost)
-        self.adjusts = []  # (bucket, delta)
-
-    async def take(self, bucket, capacity, refill_per_sec, cost=1):
-        if self.down:
-            raise LimiterUnavailable("redis down")
-        self.takes.append((bucket, cost))
-        if self.deny and bucket.startswith(self.deny):
-            return Decision(allowed=False, remaining=0, retry_after=2.5)
-        return Decision(allowed=True, remaining=capacity - cost, retry_after=0)
-
-    async def adjust(self, bucket, capacity, refill_per_sec, delta):
-        if self.down:
-            raise LimiterUnavailable("redis down")
-        self.adjusts.append((bucket, delta))
-        return 0.0
-
-
-@pytest.fixture
-async def client(monkeypatch):
-    monkeypatch.setattr(mock_server, "CHUNK_DELAY", 0)  # no waiting between chunks in tests
-    monkeypatch.setattr(gateway_main, "BACKOFF_BASE", 0)  # retry at once in tests
-    monkeypatch.setattr(gateway_main, "BACKOFF_CAP", 0.5)  # mock-429 says retry-after 1 s: too long, give up
-    mock_server.CALLS.clear()
-    mock_server.ATTEMPTS.clear()
-    upstream = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=mock_server.app), base_url="http://mock/v1"
-    )
-    # What lifespan normally sets up:
-    gateway_app.state.http = upstream
-    gateway_app.state.keys = FakeKeyStore()
-    gateway_app.state.limiter = FakeLimiter()
-    gateway_app.state.retry_budget = RetryBudget()
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=gateway_app),
-        base_url="http://gateway",
-        headers={"Authorization": f"Bearer {GOOD_KEY}"},
-    ) as c:
-        yield c
-    await upstream.aclose()
-
-
-def sse_events(text: str) -> list[str]:
-    return [e for e in text.split("\n\n") if e.strip()]
 
 
 # --- basics ------------------------------------------------------------------

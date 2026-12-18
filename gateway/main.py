@@ -21,8 +21,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.requests import ClientDisconnect
 
+from gateway import providers as provider_config
 from gateway.auth import ApiKey, KeyStoreUnavailable, PostgresKeyStore
+from gateway.breaker import OPEN, CircuitBreaker
 from gateway.log import log_event
+from gateway.providers import Provider
 from gateway.ratelimit import LimiterUnavailable, RateLimiter
 from gateway.retry import RETRYABLE_STATUS, RetryBudget, backoff_delay, parse_retry_after
 from gateway.tokens import StreamStats, estimate_prompt_tokens, usage_total
@@ -47,6 +50,10 @@ MAX_RETRIES = int(os.getenv("MAX_RETRIES", "2"))            # so at most 3 attem
 BACKOFF_BASE = float(os.getenv("BACKOFF_BASE_S", "0.2"))    # waits: up to 0.2 s, then up to 0.4 s, ...
 BACKOFF_CAP = float(os.getenv("BACKOFF_CAP_S", "2"))        # ...never more than 2 s
 RETRY_BUDGET_RATIO = float(os.getenv("RETRY_BUDGET_RATIO", "0.1"))  # retries <= 10% of requests
+# Circuit breaker per provider.
+BREAKER_FAILURES = int(os.getenv("BREAKER_FAILURES", "5"))     # failures in a row before it opens
+BREAKER_OPEN_S = float(os.getenv("BREAKER_OPEN_S", "30"))      # how long it stays open before a test request
+ROUTES = provider_config.ROUTES
 
 TIMEOUT = httpx.Timeout(connect=CONNECT_TIMEOUT, read=CHUNK_GAP_TIMEOUT, write=10.0, pool=5.0)
 
@@ -60,11 +67,18 @@ async def lifespan(app: FastAPI):
     app.state.keys = PostgresKeyStore(db_pool)
     app.state.limiter = RateLimiter(redis_client)
     app.state.retry_budget = RetryBudget(ratio=RETRY_BUDGET_RATIO)
+    app.state.providers = provider_config.build_providers(TIMEOUT)
+    app.state.breakers = {}
+    app.state.redis = redis_client
+    app.state.db = db_pool
     log_event("startup", upstream=UPSTREAM_BASE_URL, rate_limit_fail_mode=RATE_LIMIT_FAIL_MODE,
               token_budget_fail_mode=TOKEN_BUDGET_FAIL_MODE, default_max_tokens=DEFAULT_MAX_TOKENS,
-              max_retries=MAX_RETRIES, first_token_timeout_s=FIRST_TOKEN_TIMEOUT, total_timeout_s=TOTAL_TIMEOUT)
+              max_retries=MAX_RETRIES, first_token_timeout_s=FIRST_TOKEN_TIMEOUT, total_timeout_s=TOTAL_TIMEOUT,
+              providers=sorted(app.state.providers), breaker_failures=BREAKER_FAILURES, breaker_open_s=BREAKER_OPEN_S)
     yield
     await app.state.http.aclose()
+    for provider in app.state.providers.values():
+        await provider.client.aclose()
     await redis_client.aclose()
     await db_pool.close()
 
@@ -172,6 +186,57 @@ async def settle(limiter, res: Reservation | None, actual: int, fields: dict, so
             await limiter.adjust(res.bucket, res.key.tokens_per_minute, res.key.tokens_per_minute / 60, delta)
     except LimiterUnavailable:
         log_event("token_settle_failed", **fields, delta=delta)
+
+
+def get_provider(app: FastAPI, name: str) -> Provider:
+    if name == "default":  # the single upstream from UPSTREAM_BASE_URL
+        return Provider("default", app.state.http, UPSTREAM_API_KEY)
+    return app.state.providers[name]
+
+
+def get_breaker(app: FastAPI, name: str) -> CircuitBreaker:
+    breakers = app.state.breakers
+    if name not in breakers:
+        breakers[name] = CircuitBreaker(
+            name, failure_threshold=BREAKER_FAILURES, open_seconds=BREAKER_OPEN_S,
+            on_change=lambda n, old, new, why: log_event("breaker_state", provider=n, old=old, new=new, reason=why),
+        )
+    return breakers[name]
+
+
+def resolve_route(app: FastAPI, model: str) -> list[tuple[str, str]]:
+    """Fallback chain for a model name. Providers that are not configured are left out."""
+    if model in ROUTES:
+        return [(p, m) for p, m in ROUTES[model] if p in app.state.providers]
+    return [("default", model)]
+
+
+@app.get("/health/ready")
+async def ready(request: Request):
+    """Can this instance serve traffic? Checks its dependencies without calling any LLM."""
+    app_state = request.app.state
+    checks = {}
+    try:
+        with anyio.fail_after(2):
+            await app_state.redis.ping()
+        checks["redis"] = "ok"
+    except Exception:  # any failure here simply means "not ready"
+        checks["redis"] = "down"
+    try:
+        with anyio.fail_after(2):
+            await app_state.db.fetchval("SELECT 1")
+        checks["postgres"] = "ok"
+    except Exception:
+        checks["postgres"] = "down"
+    provider_states = {
+        name: (app_state.breakers[name].state if name in app_state.breakers else "closed")
+        for name in app_state.providers
+    }
+    checks["providers"] = provider_states
+    any_provider = any(state != OPEN for state in provider_states.values())
+    is_ready = checks["redis"] == "ok" and checks["postgres"] == "ok" and any_provider
+    return JSONResponse({"status": "ready" if is_ready else "not_ready", "checks": checks},
+                        status_code=200 if is_ready else 503)
 
 
 @app.get("/health/live")
@@ -298,43 +363,95 @@ async def chat_completions(request: Request):
         client_wants_usage = bool(options.get("include_usage"))
         body["stream_options"] = {**options, "include_usage": True}
 
-    # 5) Call the upstream, retrying failures that happen before the first byte -------
-    http: httpx.AsyncClient = request.app.state.http
+    # 5) Pick a provider and call it. Retries and failover happen only before the first byte.
+    chain = resolve_route(request.app, body["model"])
+    if not chain:
+        await settle(limiter, res, 0, fields, "no_provider")
+        log_event("request_done", **fields, status=503, outcome="no_provider_configured")
+        return openai_error(503, f"No provider is configured for model '{body['model']}'",
+                            "service_unavailable", request_id, rl_headers)
     budget: RetryBudget = request.app.state.retry_budget
     budget.on_request()
-    # Never forward the caller's key upstream: the gateway uses its own provider key.
-    headers = {"Authorization": f"Bearer {UPSTREAM_API_KEY}", "x-request-id": request_id}
 
+    result = None
+    last_fail: UpstreamFailure | None = None
+    chosen: Provider | None = None
+    breaker: CircuitBreaker | None = None
+    pos = 0          # position in the fallback chain to try next
     attempt = 0
-    while True:
+    while attempt < 1 + MAX_RETRIES:
+        # First provider (from `pos` on) whose circuit breaker lets a request through.
+        pick = None
+        for i in range(pos, len(chain)):
+            if get_breaker(request.app, chain[i][0]).allow():
+                pick = i
+                break
+            log_event("provider_skipped", **fields, provider=chain[i][0], reason="circuit_open")
+        if pick is None:
+            break
+
         attempt += 1
+        name, upstream_model = chain[pick]
+        provider = get_provider(request.app, name)
+        breaker = get_breaker(request.app, name)
+        # Never forward the caller's key upstream: each provider gets the gateway's own key.
+        headers = {"Authorization": f"Bearer {provider.api_key}", "x-request-id": request_id}
         try:
-            result = await _attempt(http, body, headers, stream, client_wants_usage)
+            result = await _attempt(provider.client, {**body, "model": upstream_model}, headers,
+                                    stream, client_wants_usage)
+            breaker.record_success()
+            chosen = provider
             break
         except UpstreamFailure as fail:
-            delay = None
-            if fail.retryable and attempt <= MAX_RETRIES:
-                delay = backoff_delay(attempt, BACKOFF_BASE, BACKOFF_CAP, fail.retry_after)
-            if delay is not None:
-                if budget.try_spend():
-                    log_event("upstream_retry", **fields, attempt=attempt, reason=fail.outcome,
-                              status=fail.status, wait_ms=round(delay * 1000, 1))
-                    await anyio.sleep(delay)
-                    continue
-                log_event("retry_budget_exhausted", **fields, attempt=attempt, reason=fail.outcome)
-            # Give up: nothing was generated for the client, so refund the whole reservation.
-            await settle(limiter, res, 0, fields, "upstream_failed")
-            log_event("request_done", **fields, status=fail.status, outcome=fail.outcome,
-                      attempts=attempt, total_ms=ms_since(start))
-            if fail.body is not None:  # the provider's own error, passed through unchanged
-                return JSONResponse(status_code=fail.status, content=fail.body, headers=out_headers)
-            return openai_error(fail.status, fail.message, fail.err_type, request_id, rl_headers)
+            last_fail = fail
+            if not fail.retryable:
+                breaker.record_success()  # e.g. 400: the provider is up, the request is wrong
+                break
+            breaker.record_failure()
+            if attempt >= 1 + MAX_RETRIES:
+                break
+            if pick + 1 < len(chain):
+                # Fail over to the next provider straight away: no wait, and it adds no load
+                # to the provider that is struggling, so it does not use the retry budget.
+                log_event("provider_failover", **fields, attempt=attempt, provider=name,
+                          next_provider=chain[pick + 1][0], reason=fail.outcome, status=fail.status)
+                pos = pick + 1
+                continue
+            # Same provider again: wait a random time first, and only within the retry budget.
+            delay = backoff_delay(attempt, BACKOFF_BASE, BACKOFF_CAP, fail.retry_after)
+            if delay is None:
+                break
+            if not budget.try_spend():
+                log_event("retry_budget_exhausted", **fields, attempt=attempt, provider=name,
+                          reason=fail.outcome)
+                break
+            log_event("upstream_retry", **fields, attempt=attempt, provider=name, reason=fail.outcome,
+                      status=fail.status, wait_ms=round(delay * 1000, 1))
+            await anyio.sleep(delay)
+            pos = pick
+
+    if result is None:
+        # Give up: nothing was generated for the client, so refund the whole reservation.
+        await settle(limiter, res, 0, fields, "upstream_failed")
+        if last_fail is None:  # every provider's breaker was open: we did not even try
+            log_event("request_done", **fields, status=503, outcome="all_providers_open", attempts=0,
+                      total_ms=ms_since(start))
+            return openai_error(503, "All providers for this model are unavailable right now. Try again shortly.",
+                                "service_unavailable", request_id, rl_headers)
+        log_event("request_done", **fields, status=last_fail.status, outcome=last_fail.outcome,
+                  attempts=attempt, total_ms=ms_since(start))
+        if last_fail.body is not None:  # the provider's own error, passed through unchanged
+            return JSONResponse(status_code=last_fail.status, content=last_fail.body, headers=out_headers)
+        return openai_error(last_fail.status, last_fail.message, last_fail.err_type, request_id, rl_headers)
+
+    fields = {**fields, "provider": chosen.name}
+    out_headers = {**out_headers, "x-tokengate-provider": chosen.name}
 
     upstream_ms = ms_since(start)
 
     if stream:
         return ClosingStreamingResponse(
-            _relay(result, fields, start, upstream_ms, limiter, res, prompt_estimate, attempt),
+            _relay(result, fields, start, upstream_ms, limiter, res, prompt_estimate, attempt, breaker),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -433,7 +550,8 @@ async def _attempt(http: httpx.AsyncClient, body: dict, headers: dict, stream: b
 
 
 async def _relay(s: StreamStart, fields: dict, start: float, upstream_ms: float,
-                 limiter, res: Reservation | None, prompt_estimate: int, attempts: int):
+                 limiter, res: Reservation | None, prompt_estimate: int, attempts: int,
+                 breaker: "CircuitBreaker | None" = None):
     """Send the first event, then forward each later SSE event as soon as it is complete."""
     buffer = s.buffer
     bytes_out = 0
@@ -476,6 +594,9 @@ async def _relay(s: StreamStart, fields: dict, start: float, upstream_ms: float,
         outcome = "client_disconnected"
         raise
     finally:
+        # A provider that breaks mid-answer counts as a failure for its circuit breaker.
+        if breaker is not None and outcome in ("upstream_dropped", "upstream_stalled", "total_timeout"):
+            breaker.record_failure()
         # Close the upstream connection no matter how we got here. "shield" stops a
         # cancellation from interrupting the close itself.
         with anyio.CancelScope(shield=True):
