@@ -21,13 +21,19 @@ def estimate_prompt_tokens(messages: list) -> int:
     return chars // 4 + 4 * len(messages) + 3
 
 
-def usage_total(usage) -> int | None:
+def usage_split(usage) -> tuple[int, int] | None:
+    """(prompt_tokens, completion_tokens) from a provider's usage object, if it is complete."""
     if not isinstance(usage, dict):
         return None
     prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
     if isinstance(prompt, int) and isinstance(completion, int):
-        return prompt + completion
+        return prompt, completion
     return None
+
+
+def usage_total(usage) -> int | None:
+    split = usage_split(usage)
+    return None if split is None else split[0] + split[1]
 
 
 @dataclass

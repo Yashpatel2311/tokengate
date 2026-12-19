@@ -1,6 +1,9 @@
 """Shared test constants and small fakes (imported by conftest.py and the test files)."""
 
+from decimal import Decimal
+
 from gateway.auth import ApiKey, KeyStoreUnavailable
+from gateway.ledger import LedgerUnavailable
 from gateway.ratelimit import Decision, LimiterUnavailable
 
 URL = "/v1/chat/completions"
@@ -66,6 +69,31 @@ class FakeDB:
         if self.down:
             raise ConnectionError("postgres down")
         return 1
+
+
+class FakeLedger:
+    """Keeps rows in a dict keyed by entry_id, like the real table's primary key."""
+
+    def __init__(self, down: bool = False, spent: dict | None = None):
+        self.down = down
+        self.rows = {}
+        self.write_calls = 0
+        self.extra_spent = spent or {}  # pretend earlier spending, e.g. {"p2": Decimal("1.99")}
+
+    async def record(self, row):
+        self.write_calls += 1
+        if self.down:
+            raise LedgerUnavailable("postgres down")
+        if row.entry_id in self.rows:  # ON CONFLICT (entry_id) DO NOTHING
+            return False
+        self.rows[row.entry_id] = row
+        return True
+
+    async def spent(self, provider):
+        if self.down:
+            raise LedgerUnavailable("postgres down")
+        total = sum((r.cost_usd for r in self.rows.values() if r.provider == provider), Decimal("0"))
+        return total + self.extra_spent.get(provider, Decimal("0"))
 
 
 def sse_events(text: str) -> list[str]:

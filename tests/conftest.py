@@ -2,10 +2,11 @@ import httpx
 import pytest
 
 from gateway import main as gateway_main
+from gateway import pricing
 from gateway.main import app as gateway_app
 from gateway.providers import Provider
 from gateway.retry import RetryBudget
-from helpers import GOOD_KEY, FakeDB, FakeKeyStore, FakeLimiter, FakeRedis
+from helpers import GOOD_KEY, FakeDB, FakeKeyStore, FakeLedger, FakeLimiter, FakeRedis
 from mock_upstream import server as mock_server
 
 
@@ -26,6 +27,9 @@ async def client(monkeypatch):
         "chain-bad-request": [("p1", "mock-400"), ("p2", "mock")],
         "single-test": [("p1", "mock-500")],
     })
+    # Test prices: p1 and "default" are free, p2 is free unless a test makes it paid.
+    monkeypatch.setattr(pricing, "PRICES", {"default": pricing.FREE, "p1": pricing.FREE, "p2": pricing.FREE})
+    monkeypatch.setattr(pricing, "SPEND_CAPS", {})
     mock_server.CALLS.clear()
     mock_server.ATTEMPTS.clear()
     mock_server.OUTAGE["on"] = False
@@ -40,6 +44,7 @@ async def client(monkeypatch):
     gateway_app.state.breakers = {}
     gateway_app.state.redis = FakeRedis()
     gateway_app.state.db = FakeDB()
+    gateway_app.state.ledger = FakeLedger()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=gateway_app),
         base_url="http://gateway",

@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 
 import anyio
 import asyncpg
@@ -21,14 +22,16 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.requests import ClientDisconnect
 
+from gateway import pricing
 from gateway import providers as provider_config
 from gateway.auth import ApiKey, KeyStoreUnavailable, PostgresKeyStore
 from gateway.breaker import OPEN, CircuitBreaker
+from gateway.ledger import LedgerUnavailable, PostgresLedger, UsageRow
 from gateway.log import log_event
 from gateway.providers import Provider
 from gateway.ratelimit import LimiterUnavailable, RateLimiter
 from gateway.retry import RETRYABLE_STATUS, RetryBudget, backoff_delay, parse_retry_after
-from gateway.tokens import StreamStats, estimate_prompt_tokens, usage_total
+from gateway.tokens import StreamStats, estimate_prompt_tokens, usage_split
 
 UPSTREAM_BASE_URL = os.getenv("UPSTREAM_BASE_URL", "http://localhost:11434/v1")
 UPSTREAM_API_KEY = os.getenv("UPSTREAM_API_KEY", "ollama")  # Ollama ignores the key
@@ -65,6 +68,7 @@ async def lifespan(app: FastAPI):
     db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
     redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
     app.state.keys = PostgresKeyStore(db_pool)
+    app.state.ledger = PostgresLedger(db_pool)
     app.state.limiter = RateLimiter(redis_client)
     app.state.retry_budget = RetryBudget(ratio=RETRY_BUDGET_RATIO)
     app.state.providers = provider_config.build_providers(TIMEOUT)
@@ -74,7 +78,8 @@ async def lifespan(app: FastAPI):
     log_event("startup", upstream=UPSTREAM_BASE_URL, rate_limit_fail_mode=RATE_LIMIT_FAIL_MODE,
               token_budget_fail_mode=TOKEN_BUDGET_FAIL_MODE, default_max_tokens=DEFAULT_MAX_TOKENS,
               max_retries=MAX_RETRIES, first_token_timeout_s=FIRST_TOKEN_TIMEOUT, total_timeout_s=TOTAL_TIMEOUT,
-              providers=sorted(app.state.providers), breaker_failures=BREAKER_FAILURES, breaker_open_s=BREAKER_OPEN_S)
+              providers=sorted(app.state.providers), breaker_failures=BREAKER_FAILURES, breaker_open_s=BREAKER_OPEN_S,
+              spend_caps_usd={k: str(v) for k, v in pricing.SPEND_CAPS.items()})
     yield
     await app.state.http.aclose()
     for provider in app.state.providers.values():
@@ -115,6 +120,18 @@ class Reservation:
     @property
     def bucket(self) -> str:
         return f"rl:tok:{self.key.id}"
+
+
+@dataclass
+class Bill:
+    """Everything the ledger row needs, except the token numbers (known only at the end)."""
+    ledger: object
+    entry_id: uuid.UUID  # made here, once per request: the ledger's idempotency key
+    request_id: str
+    key_id: int
+    provider: str
+    model: str
+    provider_model: str
 
 
 @dataclass
@@ -186,6 +203,57 @@ async def settle(limiter, res: Reservation | None, actual: int, fields: dict, so
             await limiter.adjust(res.bucket, res.key.tokens_per_minute, res.key.tokens_per_minute / 60, delta)
     except LimiterUnavailable:
         log_event("token_settle_failed", **fields, delta=delta)
+
+
+async def record_usage(bill: Bill | None, outcome: str, prompt_tokens: int, completion_tokens: int,
+                       source: str, fields: dict) -> None:
+    """Write the request's ledger row. A ledger failure never breaks the user's answer."""
+    if bill is None:
+        return
+    cost = pricing.cost_usd(bill.provider, prompt_tokens, completion_tokens)
+    if cost is None:
+        log_event("price_unknown", **fields, provider=bill.provider)
+        cost = Decimal("0")
+    row = UsageRow(
+        entry_id=bill.entry_id, request_id=bill.request_id, key_id=bill.key_id, provider=bill.provider,
+        model=bill.model, provider_model=bill.provider_model, outcome=outcome, prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens, usage_source=source, cost_usd=cost,
+    )
+    try:
+        with anyio.CancelScope(shield=True):
+            inserted = await bill.ledger.record(row)
+    except LedgerUnavailable as e:
+        # Keep the whole row in the log, so it can be added to the ledger later by hand.
+        log_event("ledger_write_failed", **fields, error=str(e), row=row.__dict__)
+        return
+    log_event("ledger_written" if inserted else "ledger_duplicate", **fields, entry_id=str(bill.entry_id),
+              prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, cost_usd=str(cost))
+
+
+async def spend_cap_allows(app: FastAPI, provider: str, prompt_tokens: int, max_tokens: int,
+                           fields: dict) -> bool:
+    """May we send this request to `provider` without going over its spending cap?
+
+    Uses the WORST case (the full max_tokens), so one request can't jump over the cap.
+    If the ledger can't be read, a paid provider is not used (fail closed: it's money).
+    """
+    cap = pricing.SPEND_CAPS.get(provider)
+    if cap is None:
+        return True  # a free provider
+    worst = pricing.cost_usd(provider, prompt_tokens, max_tokens)
+    if worst is None:
+        log_event("provider_skipped", **fields, provider=provider, reason="price_unknown")
+        return False
+    try:
+        spent = await app.state.ledger.spent(provider)
+    except LedgerUnavailable:
+        log_event("provider_skipped", **fields, provider=provider, reason="ledger_unavailable")
+        return False
+    if spent + worst > cap:
+        log_event("provider_skipped", **fields, provider=provider, reason="spend_cap",
+                  spent_usd=str(spent), worst_case_usd=str(worst), cap_usd=str(cap))
+        return False
+    return True
 
 
 def get_provider(app: FastAPI, name: str) -> Provider:
@@ -376,13 +444,20 @@ async def chat_completions(request: Request):
     result = None
     last_fail: UpstreamFailure | None = None
     chosen: Provider | None = None
+    chosen_model: str | None = None
     breaker: CircuitBreaker | None = None
     pos = 0          # position in the fallback chain to try next
     attempt = 0
+    capped = False   # did we skip a provider because of its spending cap?
     while attempt < 1 + MAX_RETRIES:
-        # First provider (from `pos` on) whose circuit breaker lets a request through.
+        # First provider (from `pos` on) that is under its spending cap and whose
+        # circuit breaker lets a request through. (Cap first: allow() may use up the
+        # breaker's one half-open test request.)
         pick = None
         for i in range(pos, len(chain)):
+            if not await spend_cap_allows(request.app, chain[i][0], prompt_estimate, max_tokens, fields):
+                capped = True
+                continue
             if get_breaker(request.app, chain[i][0]).allow():
                 pick = i
                 break
@@ -401,6 +476,7 @@ async def chat_completions(request: Request):
                                     stream, client_wants_usage)
             breaker.record_success()
             chosen = provider
+            chosen_model = upstream_model
             break
         except UpstreamFailure as fail:
             last_fail = fail
@@ -433,25 +509,32 @@ async def chat_completions(request: Request):
     if result is None:
         # Give up: nothing was generated for the client, so refund the whole reservation.
         await settle(limiter, res, 0, fields, "upstream_failed")
-        if last_fail is None:  # every provider's breaker was open: we did not even try
+        if last_fail is None:  # we did not even try: every provider was skipped
+            if capped:
+                log_event("request_done", **fields, status=503, outcome="spend_cap_reached", attempts=0,
+                          total_ms=ms_since(start))
+                return openai_error(503, "The paid provider for this model has reached its spending cap.",
+                                    "service_unavailable", request_id, rl_headers)
             log_event("request_done", **fields, status=503, outcome="all_providers_open", attempts=0,
                       total_ms=ms_since(start))
             return openai_error(503, "All providers for this model are unavailable right now. Try again shortly.",
                                 "service_unavailable", request_id, rl_headers)
         log_event("request_done", **fields, status=last_fail.status, outcome=last_fail.outcome,
-                  attempts=attempt, total_ms=ms_since(start))
+                  attempts=attempt, skipped_for_spend_cap=capped, total_ms=ms_since(start))
         if last_fail.body is not None:  # the provider's own error, passed through unchanged
             return JSONResponse(status_code=last_fail.status, content=last_fail.body, headers=out_headers)
         return openai_error(last_fail.status, last_fail.message, last_fail.err_type, request_id, rl_headers)
 
     fields = {**fields, "provider": chosen.name}
     out_headers = {**out_headers, "x-tokengate-provider": chosen.name}
+    bill = Bill(ledger=request.app.state.ledger, entry_id=uuid.uuid4(), request_id=request_id, key_id=key.id,
+                provider=chosen.name, model=str(body["model"]), provider_model=str(chosen_model))
 
     upstream_ms = ms_since(start)
 
     if stream:
         return ClosingStreamingResponse(
-            _relay(result, fields, start, upstream_ms, limiter, res, prompt_estimate, attempt, breaker),
+            _relay(result, fields, start, upstream_ms, limiter, res, prompt_estimate, attempt, breaker, bill),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -462,11 +545,12 @@ async def chat_completions(request: Request):
 
     # Non-streaming: we already have the whole answer. Settle with the real usage.
     data = result
-    actual = usage_total(data.get("usage")) if isinstance(data, dict) else None
+    split = usage_split(data.get("usage")) if isinstance(data, dict) else None
     source = "provider"
-    if actual is None:
-        actual, source = prompt_estimate + _estimate_answer_tokens(data), "estimated"
-    await settle(limiter, res, actual, fields, source)
+    if split is None:
+        split, source = (prompt_estimate, _estimate_answer_tokens(data)), "estimated"
+    await settle(limiter, res, split[0] + split[1], fields, source)
+    await record_usage(bill, "ok", split[0], split[1], source, fields)
     log_event("request_done", **fields, status=200, outcome="ok", attempts=attempt,
               upstream_ms=upstream_ms, total_ms=ms_since(start))
     return JSONResponse(content=data, headers=out_headers)
@@ -551,7 +635,7 @@ async def _attempt(http: httpx.AsyncClient, body: dict, headers: dict, stream: b
 
 async def _relay(s: StreamStart, fields: dict, start: float, upstream_ms: float,
                  limiter, res: Reservation | None, prompt_estimate: int, attempts: int,
-                 breaker: "CircuitBreaker | None" = None):
+                 breaker: "CircuitBreaker | None" = None, bill: Bill | None = None):
     """Send the first event, then forward each later SSE event as soon as it is complete."""
     buffer = s.buffer
     bytes_out = 0
@@ -601,11 +685,13 @@ async def _relay(s: StreamStart, fields: dict, start: float, upstream_ms: float,
         # cancellation from interrupting the close itself.
         with anyio.CancelScope(shield=True):
             await s.upstream.aclose()
-            actual = usage_total(s.stats.usage)
+            split = usage_split(s.stats.usage)
             source = "provider"
-            if actual is None:  # no usage chunk (provider doesn't send it, or the stream broke)
-                actual, source = prompt_estimate + s.stats.completion_chars // 4 + 1, "estimated"
-            await settle(limiter, res, actual, fields, source)
+            if split is None:  # no usage chunk (provider doesn't send it, or the stream broke)
+                split, source = (prompt_estimate, s.stats.completion_chars // 4 + 1), "estimated"
+            await settle(limiter, res, split[0] + split[1], fields, source)
+            # Bill what was generated, even if the client left early: the provider still charged us.
+            await record_usage(bill, outcome, split[0], split[1], source, fields)
         log_event("request_done", **fields, status=200, outcome=outcome, attempts=attempts,
                   upstream_ms=upstream_ms, first_byte_ms=first_byte_ms, bytes_out=bytes_out,
                   total_ms=ms_since(start))
