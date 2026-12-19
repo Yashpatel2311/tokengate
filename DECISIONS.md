@@ -68,3 +68,11 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **Readiness:** /health/ready is 503 when Redis or Postgres is down or every provider's breaker is open.
 **Measured (two mocks, 15 s cooldown):** during an outage on the primary, 8 of 8 requests returned 200 from the backup; the primary received only 5 calls before its breaker opened, then none. After the outage ended and the cooldown passed, one test request closed the breaker and traffic returned to the primary.
 **Without a DeepSeek key:** the "chat" route has only Ollama, so an Ollama outage returns 502 after 3 attempts.
+
+## D-11 · Usage ledger and spending cap · 2026-12-19
+**Decision:** one Postgres row per answered request (usage_ledger): key, provider, prompt and completion tokens, cost in USD as NUMERIC(12,6). Prices are $ per 1M tokens, kept as Decimal.
+**Idempotency:** the primary key is entry_id, a UUID made by the gateway once per request, not the client's x-request-id (a client could reuse that id to avoid being billed). Writes are retried up to 3 times with INSERT ... ON CONFLICT (entry_id) DO NOTHING, so a retried write never bills twice.
+**Cap:** before calling a paid provider, the gateway checks spent + worst case (prompt estimate + full max_tokens at its price) <= cap. Over the cap, the provider is skipped; if no provider is left, 503. If the ledger can't be read, paid providers are skipped (fail closed); free ones still answer. A failed ledger write never breaks the answer; the full row is logged as ledger_write_failed.
+**Known limit:** requests checked at the same moment can each pass, so spending can go over the cap by about one worst case per request in flight.
+**Measured (mock-paid, made-up price $10,000 / $30,000 per 1M):** with max_tokens 20, requests 1-3 cost $0.61 each; request 4 was refused (spent $1.83 + worst case $0.67 > $2). Writing the same entry_id twice gave INSERT 0 1, then INSERT 0 0.
+**DeepSeek:** used only if DEEPSEEK_API_KEY and both price variables are set; there is no default price, because prices change.
