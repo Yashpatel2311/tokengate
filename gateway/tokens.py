@@ -43,6 +43,8 @@ class StreamStats:
     usage: dict | None = None
     completion_chars: int = 0
     events_hidden: int = field(default=0)
+    text: list = field(default_factory=list)  # the answer's pieces, kept for the cache
+    finish_reason: str | None = None          # set only when the provider finished the answer
 
     def inspect(self, event: bytes) -> bytes | None:
         """Look at one SSE event. Return the bytes to forward, or None to hide it."""
@@ -64,6 +66,9 @@ class StreamStats:
             content = (choice.get("delta") or {}).get("content")
             if isinstance(content, str):
                 self.completion_chars += len(content)
+                self.text.append(content)
+            if choice.get("finish_reason"):
+                self.finish_reason = choice["finish_reason"]
 
         if obj.get("usage"):
             self.usage = obj["usage"]

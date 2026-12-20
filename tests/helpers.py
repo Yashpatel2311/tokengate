@@ -3,6 +3,7 @@
 from decimal import Decimal
 
 from gateway.auth import ApiKey, KeyStoreUnavailable
+from gateway.cache import CacheUnavailable
 from gateway.ledger import LedgerUnavailable
 from gateway.ratelimit import Decision, LimiterUnavailable
 
@@ -94,6 +95,24 @@ class FakeLedger:
             raise LedgerUnavailable("postgres down")
         total = sum((r.cost_usd for r in self.rows.values() if r.provider == provider), Decimal("0"))
         return total + self.extra_spent.get(provider, Decimal("0"))
+
+
+class FakeCache:
+    """A dict instead of Redis. `down` = every call fails like an unreachable Redis."""
+
+    def __init__(self, down: bool = False):
+        self.down = down
+        self.entries = {}
+
+    async def get(self, cache_key):
+        if self.down:
+            raise CacheUnavailable("redis down")
+        return self.entries.get(cache_key)
+
+    async def put(self, cache_key, entry):
+        if self.down:
+            raise CacheUnavailable("redis down")
+        self.entries[cache_key] = entry
 
 
 def sse_events(text: str) -> list[str]:

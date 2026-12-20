@@ -26,6 +26,7 @@ from gateway import pricing
 from gateway import providers as provider_config
 from gateway.auth import ApiKey, KeyStoreUnavailable, PostgresKeyStore
 from gateway.breaker import OPEN, CircuitBreaker
+from gateway.cache import CacheUnavailable, RedisCache, is_cacheable, make_cache_key
 from gateway.ledger import LedgerUnavailable, PostgresLedger, UsageRow
 from gateway.log import log_event
 from gateway.providers import Provider
@@ -57,6 +58,10 @@ RETRY_BUDGET_RATIO = float(os.getenv("RETRY_BUDGET_RATIO", "0.1"))  # retries <=
 BREAKER_FAILURES = int(os.getenv("BREAKER_FAILURES", "5"))     # failures in a row before it opens
 BREAKER_OPEN_S = float(os.getenv("BREAKER_OPEN_S", "30"))      # how long it stays open before a test request
 ROUTES = provider_config.ROUTES
+# Exact cache (temperature 0 only).
+CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "3600"))            # forget an answer after 1 hour
+CACHE_MAX_CHARS = int(os.getenv("CACHE_MAX_CHARS", "64000"))   # don't store huge answers
+REPLAY_CHUNK_CHARS = 24                                        # cached answers are re-streamed in small pieces
 
 TIMEOUT = httpx.Timeout(connect=CONNECT_TIMEOUT, read=CHUNK_GAP_TIMEOUT, write=10.0, pool=5.0)
 
@@ -69,6 +74,7 @@ async def lifespan(app: FastAPI):
     redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
     app.state.keys = PostgresKeyStore(db_pool)
     app.state.ledger = PostgresLedger(db_pool)
+    app.state.cache = RedisCache(redis_client, CACHE_TTL_S)
     app.state.limiter = RateLimiter(redis_client)
     app.state.retry_budget = RetryBudget(ratio=RETRY_BUDGET_RATIO)
     app.state.providers = provider_config.build_providers(TIMEOUT)
@@ -79,7 +85,7 @@ async def lifespan(app: FastAPI):
               token_budget_fail_mode=TOKEN_BUDGET_FAIL_MODE, default_max_tokens=DEFAULT_MAX_TOKENS,
               max_retries=MAX_RETRIES, first_token_timeout_s=FIRST_TOKEN_TIMEOUT, total_timeout_s=TOTAL_TIMEOUT,
               providers=sorted(app.state.providers), breaker_failures=BREAKER_FAILURES, breaker_open_s=BREAKER_OPEN_S,
-              spend_caps_usd={k: str(v) for k, v in pricing.SPEND_CAPS.items()})
+              spend_caps_usd={k: str(v) for k, v in pricing.SPEND_CAPS.items()}, cache_ttl_s=CACHE_TTL_S)
     yield
     await app.state.http.aclose()
     for provider in app.state.providers.values():
@@ -212,7 +218,7 @@ async def record_usage(bill: Bill | None, outcome: str, prompt_tokens: int, comp
         return
     cost = pricing.cost_usd(bill.provider, prompt_tokens, completion_tokens)
     if cost is None:
-        log_event("price_unknown", **fields, provider=bill.provider)
+        log_event("price_unknown", **{**fields, "provider": bill.provider})
         cost = Decimal("0")
     row = UsageRow(
         entry_id=bill.entry_id, request_id=bill.request_id, key_id=bill.key_id, provider=bill.provider,
@@ -384,7 +390,24 @@ async def chat_completions(request: Request):
     stream = body.get("stream") is True
     fields = {"request_id": request_id, "key_id": key.id, "model": body.get("model"), "stream": stream}
 
-    # 4) Token budget: reserve the worst case now, settle after ---------------------
+    # 4) Exact cache: was this exact temperature-0 request answered before? ----------
+    # Checked before the token budget: a cached answer uses no model tokens.
+    cache_key: str | None = None
+    cache_status = "bypass"  # not cacheable (temperature is not 0)
+    if is_cacheable(body):
+        cache_key = make_cache_key(key.id, body)
+        try:
+            entry = await request.app.state.cache.get(cache_key)
+            cache_status = "miss"
+        except CacheUnavailable:
+            # The cache only saves time and money: if Redis is down, just call the model.
+            log_event("cache_unavailable", **fields, action="treat_as_miss")
+            entry, cache_key, cache_status = None, None, "unavailable"
+        if entry is not None:
+            return await _serve_from_cache(request.app, entry, body, key, request_id, fields,
+                                           rl_headers, start, stream)
+
+    # 5) Token budget: reserve the worst case now, settle after ---------------------
     prompt_estimate = estimate_prompt_tokens(body["messages"])
     reserve = prompt_estimate + max_tokens
     if reserve > key.tokens_per_minute:
@@ -422,7 +445,7 @@ async def chat_completions(request: Request):
             )
         res = Reservation(key=key, reserved=reserve, prompt_estimate=prompt_estimate)
 
-    out_headers = {"x-request-id": request_id, **rl_headers}
+    out_headers = {"x-request-id": request_id, **rl_headers, "x-tokengate-cache": cache_status}
 
     # Streams: ask the provider for real usage numbers in a final chunk.
     client_wants_usage = False
@@ -431,7 +454,7 @@ async def chat_completions(request: Request):
         client_wants_usage = bool(options.get("include_usage"))
         body["stream_options"] = {**options, "include_usage": True}
 
-    # 5) Pick a provider and call it. Retries and failover happen only before the first byte.
+    # 6) Pick a provider and call it. Retries and failover happen only before the first byte.
     chain = resolve_route(request.app, body["model"])
     if not chain:
         await settle(limiter, res, 0, fields, "no_provider")
@@ -534,7 +557,8 @@ async def chat_completions(request: Request):
 
     if stream:
         return ClosingStreamingResponse(
-            _relay(result, fields, start, upstream_ms, limiter, res, prompt_estimate, attempt, breaker, bill),
+            _relay(result, fields, start, upstream_ms, limiter, res, prompt_estimate, attempt, breaker, bill,
+                   (request.app, cache_key, str(body["model"]))),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -551,6 +575,14 @@ async def chat_completions(request: Request):
         split, source = (prompt_estimate, _estimate_answer_tokens(data)), "estimated"
     await settle(limiter, res, split[0] + split[1], fields, source)
     await record_usage(bill, "ok", split[0], split[1], source, fields)
+    if cache_key is not None and isinstance(data, dict):
+        try:
+            choice = data["choices"][0]
+            await _store_in_cache(request.app, cache_key, str(body["model"]), chosen.name,
+                                  choice["message"]["content"], choice.get("finish_reason"),
+                                  data.get("usage"), fields)
+        except (KeyError, IndexError, TypeError):
+            pass  # an answer we don't understand is simply not cached
     log_event("request_done", **fields, status=200, outcome="ok", attempts=attempt,
               upstream_ms=upstream_ms, total_ms=ms_since(start))
     return JSONResponse(content=data, headers=out_headers)
@@ -635,7 +667,8 @@ async def _attempt(http: httpx.AsyncClient, body: dict, headers: dict, stream: b
 
 async def _relay(s: StreamStart, fields: dict, start: float, upstream_ms: float,
                  limiter, res: Reservation | None, prompt_estimate: int, attempts: int,
-                 breaker: "CircuitBreaker | None" = None, bill: Bill | None = None):
+                 breaker: "CircuitBreaker | None" = None, bill: Bill | None = None,
+                 cache_ctx: tuple | None = None):
     """Send the first event, then forward each later SSE event as soon as it is complete."""
     buffer = s.buffer
     bytes_out = 0
@@ -692,9 +725,79 @@ async def _relay(s: StreamStart, fields: dict, start: float, upstream_ms: float,
             await settle(limiter, res, split[0] + split[1], fields, source)
             # Bill what was generated, even if the client left early: the provider still charged us.
             await record_usage(bill, outcome, split[0], split[1], source, fields)
+            # Cache only a COMPLETE answer: not one cut off by a drop, a stall or a client leaving.
+            if cache_ctx is not None and cache_ctx[1] is not None and outcome == "ok" and s.stats.finish_reason:
+                app_, cache_key, model = cache_ctx
+                await _store_in_cache(app_, cache_key, model, fields.get("provider", ""), "".join(s.stats.text),
+                                      s.stats.finish_reason, s.stats.usage, fields)
         log_event("request_done", **fields, status=200, outcome=outcome, attempts=attempts,
                   upstream_ms=upstream_ms, first_byte_ms=first_byte_ms, bytes_out=bytes_out,
                   total_ms=ms_since(start))
+
+
+async def _store_in_cache(app: FastAPI, cache_key: str, model: str, provider: str, content,
+                          finish_reason, usage, fields: dict) -> None:
+    if not isinstance(content, str) or not finish_reason:
+        return
+    if len(content) > CACHE_MAX_CHARS:
+        log_event("cache_skipped", **fields, reason="too_big", chars=len(content))
+        return
+    entry = {"content": content, "finish_reason": finish_reason, "model": model, "provider": provider,
+             "usage": usage if isinstance(usage, dict) else None}
+    try:
+        with anyio.CancelScope(shield=True):
+            await app.state.cache.put(cache_key, entry)
+    except CacheUnavailable:
+        log_event("cache_store_failed", **fields)
+        return
+    log_event("cache_stored", **fields, chars=len(content), ttl_s=CACHE_TTL_S)
+
+
+async def _serve_from_cache(app: FastAPI, entry: dict, body: dict, key: ApiKey, request_id: str,
+                            fields: dict, rl_headers: dict, start: float, stream: bool):
+    """Answer from the cache: no token reservation, no provider call, cost $0."""
+    fields = {**fields, "provider": "cache"}
+    headers = {"x-request-id": request_id, **rl_headers,
+               "x-tokengate-cache": "hit", "x-tokengate-provider": "cache"}
+    bill = Bill(ledger=app.state.ledger, entry_id=uuid.uuid4(), request_id=request_id, key_id=key.id,
+                provider="cache", model=str(body["model"]), provider_model=f"cached:{entry.get('provider', '')}")
+    await record_usage(bill, "cache_hit", 0, 0, "cache", fields)
+    log_event("request_done", **fields, status=200, outcome="cache_hit", attempts=0,
+              cached_from=entry.get("provider"), total_ms=ms_since(start))
+    if stream:
+        wants_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        return StreamingResponse(_replay(entry, wants_usage), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", **headers})
+    answer = {
+        "id": f"chatcmpl-cache-{uuid.uuid4().hex[:12]}", "object": "chat.completion",
+        "created": int(time.time()), "model": entry.get("model"),
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": entry["content"]},
+                     "finish_reason": entry.get("finish_reason")}],
+    }
+    if entry.get("usage"):
+        answer["usage"] = entry["usage"]
+    return JSONResponse(answer, headers=headers)
+
+
+async def _replay(entry: dict, include_usage: bool):
+    """Re-send a cached answer in the same SSE format a provider uses, so clients can't tell."""
+    cid, created, model = f"chatcmpl-cache-{uuid.uuid4().hex[:12]}", int(time.time()), entry.get("model")
+
+    def chunk(delta: dict, finish_reason=None) -> bytes:
+        obj = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
+        return f"data: {json.dumps(obj)}\n\n".encode()
+
+    yield chunk({"role": "assistant", "content": ""})
+    text = entry["content"]
+    for i in range(0, len(text), REPLAY_CHUNK_CHARS):
+        yield chunk({"content": text[i:i + REPLAY_CHUNK_CHARS]})
+    yield chunk({}, entry.get("finish_reason"))
+    if include_usage and entry.get("usage"):
+        obj = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+               "choices": [], "usage": entry["usage"]}
+        yield f"data: {json.dumps(obj)}\n\n".encode()
+    yield b"data: [DONE]\n\n"
 
 
 def _estimate_answer_tokens(data) -> int:

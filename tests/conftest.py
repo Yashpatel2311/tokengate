@@ -6,7 +6,7 @@ from gateway import pricing
 from gateway.main import app as gateway_app
 from gateway.providers import Provider
 from gateway.retry import RetryBudget
-from helpers import GOOD_KEY, FakeDB, FakeKeyStore, FakeLedger, FakeLimiter, FakeRedis
+from helpers import GOOD_KEY, FakeCache, FakeDB, FakeKeyStore, FakeLedger, FakeLimiter, FakeRedis
 from mock_upstream import server as mock_server
 
 
@@ -28,7 +28,7 @@ async def client(monkeypatch):
         "single-test": [("p1", "mock-500")],
     })
     # Test prices: p1 and "default" are free, p2 is free unless a test makes it paid.
-    monkeypatch.setattr(pricing, "PRICES", {"default": pricing.FREE, "p1": pricing.FREE, "p2": pricing.FREE})
+    monkeypatch.setattr(pricing, "PRICES", {"default": pricing.FREE, "cache": pricing.FREE, "p1": pricing.FREE, "p2": pricing.FREE})
     monkeypatch.setattr(pricing, "SPEND_CAPS", {})
     mock_server.CALLS.clear()
     mock_server.ATTEMPTS.clear()
@@ -45,6 +45,7 @@ async def client(monkeypatch):
     gateway_app.state.redis = FakeRedis()
     gateway_app.state.db = FakeDB()
     gateway_app.state.ledger = FakeLedger()
+    gateway_app.state.cache = FakeCache()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=gateway_app),
         base_url="http://gateway",

@@ -31,6 +31,7 @@ def price_from_env(prefix: str) -> Price | None:
 
 PRICES: dict[str, Price] = {
     "default": FREE,
+    "cache": FREE,         # answered from the exact cache: no provider was called
     "ollama": FREE,        # runs on your own Mac
     "mock-primary": FREE,
     "mock-backup": FREE,
