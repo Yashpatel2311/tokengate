@@ -76,3 +76,13 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **Known limit:** requests checked at the same moment can each pass, so spending can go over the cap by about one worst case per request in flight.
 **Measured (mock-paid, made-up price $10,000 / $30,000 per 1M):** with max_tokens 20, requests 1-3 cost $0.61 each; request 4 was refused (spent $1.83 + worst case $0.67 > $2). Writing the same entry_id twice gave INSERT 0 1, then INSERT 0 0.
 **DeepSeek:** used only if DEEPSEEK_API_KEY and both price variables are set; there is no default price, because prices change.
+
+## D-12 · Exact cache · 2026-12-19
+**Decision:** cache answers in Redis only when the client sends temperature 0 (and n = 1). The key is SHA-256 of the request with sorted JSON keys, without stream/stream_options/user, scoped per API key: cache:v1:<key id>:<hash>. Entries expire after 1 hour (CACHE_TTL_S).
+**Why exact, not semantic:** a semantic cache can return an answer to a different question. Exact matching is never wrong; it just hits less often.
+**Why per key:** a shared cache would let one customer learn, by timing, that another customer asked the same question.
+**What is stored:** only complete answers (the provider sent a finish_reason). Streams that broke, stalled or were left by the client are never stored. Answers over 64,000 characters are not stored.
+**On a hit:** no token reservation, no provider call; the answer is replayed in the same SSE or JSON format, with x-tokengate-cache: hit and x-tokengate-provider: cache. A ledger row is written with provider "cache" and cost 0. The request still counts toward the requests-per-minute limit.
+**Order:** the cache is checked before the token budget, so a hit needs no reservation.
+**Redis down:** treated as a miss (the cache only saves time). In practice the token budget fails closed first, so the request gets 503 anyway.
+**Measured (mocks):** miss 52 ms, hit 4 ms; temperature 0.7 always reached the model.
