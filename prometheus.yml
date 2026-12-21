@@ -1,0 +1,10 @@
+# Prometheus (in Docker) visits the gateway (on your Mac) every 5 seconds.
+# host.docker.internal = "the computer running Docker", seen from inside a container.
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: tokengate
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8080"]

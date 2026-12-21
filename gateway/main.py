@@ -19,16 +19,16 @@ import asyncpg
 import httpx
 import redis.asyncio as aioredis
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
-from gateway import pricing
+from gateway import metrics, pricing
 from gateway import providers as provider_config
 from gateway.auth import ApiKey, KeyStoreUnavailable, PostgresKeyStore
 from gateway.breaker import OPEN, CircuitBreaker
 from gateway.cache import CacheUnavailable, RedisCache, is_cacheable, make_cache_key
 from gateway.ledger import LedgerUnavailable, PostgresLedger, UsageRow
-from gateway.log import log_event
+from gateway.log import add_listener, log_event
 from gateway.providers import Provider
 from gateway.ratelimit import LimiterUnavailable, RateLimiter
 from gateway.retry import RETRYABLE_STATUS, RetryBudget, backoff_delay, parse_retry_after
@@ -62,6 +62,10 @@ ROUTES = provider_config.ROUTES
 CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "3600"))            # forget an answer after 1 hour
 CACHE_MAX_CHARS = int(os.getenv("CACHE_MAX_CHARS", "64000"))   # don't store huge answers
 REPLAY_CHUNK_CHARS = 24                                        # cached answers are re-streamed in small pieces
+
+# Every log event also updates the Prometheus metrics (see gateway/metrics.py).
+add_listener(metrics.on_event)
+metrics.set_known_models(ROUTES)
 
 TIMEOUT = httpx.Timeout(connect=CONNECT_TIMEOUT, read=CHUNK_GAP_TIMEOUT, write=10.0, pool=5.0)
 
@@ -313,6 +317,14 @@ async def ready(request: Request):
                         status_code=200 if is_ready else 503)
 
 
+@app.get("/metrics")
+async def prometheus_metrics() -> Response:
+    """Numbers for Prometheus. Meant for your own monitoring, not for clients:
+    in production, keep it off the public internet (nginx will block it later)."""
+    body, content_type = metrics.render()
+    return Response(body, media_type=content_type)
+
+
 @app.get("/health/live")
 async def live(request: Request):
     return JSONResponse({"status": "ok"}, headers={"x-request-id": get_request_id(request)})
@@ -406,6 +418,7 @@ async def chat_completions(request: Request):
         if entry is not None:
             return await _serve_from_cache(request.app, entry, body, key, request_id, fields,
                                            rl_headers, start, stream)
+    fields = {**fields, "cache": cache_status}
 
     # 5) Token budget: reserve the worst case now, settle after ---------------------
     prompt_estimate = estimate_prompt_tokens(body["messages"])
@@ -756,7 +769,7 @@ async def _store_in_cache(app: FastAPI, cache_key: str, model: str, provider: st
 async def _serve_from_cache(app: FastAPI, entry: dict, body: dict, key: ApiKey, request_id: str,
                             fields: dict, rl_headers: dict, start: float, stream: bool):
     """Answer from the cache: no token reservation, no provider call, cost $0."""
-    fields = {**fields, "provider": "cache"}
+    fields = {**fields, "provider": "cache", "cache": "hit"}
     headers = {"x-request-id": request_id, **rl_headers,
                "x-tokengate-cache": "hit", "x-tokengate-provider": "cache"}
     bill = Bill(ledger=app.state.ledger, entry_id=uuid.uuid4(), request_id=request_id, key_id=key.id,
