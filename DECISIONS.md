@@ -86,3 +86,11 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **Order:** the cache is checked before the token budget, so a hit needs no reservation.
 **Redis down:** treated as a miss (the cache only saves time). In practice the token budget fails closed first, so the request gets 503 anyway.
 **Measured (mocks):** miss 52 ms, hit 4 ms; temperature 0.7 always reached the model.
+
+## D-13 · Metrics · 2026-12-20
+**Decision:** GET /metrics in Prometheus format (prometheus-client). Metrics are fed by the same events as the JSON logs (log.add_listener), so every number matches searchable log lines and no request path needed extra code.
+**What:** requests by model/provider/status/outcome/cache; request duration and time-to-first-token histograms; tokens and cost from ledger rows; retries, failovers and skipped providers by reason; breaker state as a gauge; Redis/Postgres errors.
+**Cardinality:** label values come from small fixed sets. Unknown model names become "other"; request ids and key ids are never labels (they stay in the logs).
+**Safety:** a failing metrics listener can never break a request (errors are caught and printed).
+**Exposure:** /metrics has no auth, so it must not be public; nginx will block it from outside.
+**Prometheus:** runs in Docker Compose (prom/prometheus:v3.13.0), scraping host.docker.internal:8080 every 5 s.
