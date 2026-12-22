@@ -94,3 +94,11 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **Safety:** a failing metrics listener can never break a request (errors are caught and printed).
 **Exposure:** /metrics has no auth, so it must not be public; nginx will block it from outside.
 **Prometheus:** runs in Docker Compose (prom/prometheus:v3.13.0), scraping host.docker.internal:8080 every 5 s.
+
+## D-14 · Two instances behind nginx, everything in Docker Compose · 2026-12-22
+**Decision:** one image (python:3.12-slim, non-root user) runs gateway-a, gateway-b and both mocks. nginx (1.27-alpine) is the only public entry on :8080 and balances round robin. `docker compose up -d --build` starts all 8 services; healthchecks make nginx wait until both gateways answer /health/live.
+**Shared vs per instance:** rate limits, token budgets, the cache (Redis) and keys and the ledger (Postgres) are shared, so limits hold across instances. Circuit breakers and the retry budget are per instance (in memory): during an outage each instance needs its own 5 failures before its breaker opens.
+**nginx:** proxy_buffering off so streams arrive token by token; proxy_read_timeout 130 s (above the gateway's 120 s total); proxy_next_upstream only on connect errors/timeouts, so a POST that reached a gateway is never sent twice; /metrics returns 404 from outside, and Prometheus scrapes each instance inside Docker.
+**Visibility:** every response carries x-tokengate-instance (a or b), added by a plain ASGI middleware so streaming and disconnect handling are untouched.
+**Fresh setup:** on an empty database, Postgres runs migrations/*.sql once from docker-entrypoint-initdb.d.
+**Measured:** (fill in) round robin a/b/a/b; 20 requests at once with a 10/min key through nginx gave 10 × 200 and 10 × 429 across both instances; with gateway-a stopped, every request still returned 200 from gateway-b.
