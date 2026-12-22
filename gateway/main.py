@@ -58,6 +58,7 @@ RETRY_BUDGET_RATIO = float(os.getenv("RETRY_BUDGET_RATIO", "0.1"))  # retries <=
 BREAKER_FAILURES = int(os.getenv("BREAKER_FAILURES", "5"))     # failures in a row before it opens
 BREAKER_OPEN_S = float(os.getenv("BREAKER_OPEN_S", "30"))      # how long it stays open before a test request
 ROUTES = provider_config.ROUTES
+INSTANCE_NAME = os.getenv("INSTANCE_NAME", "local")  # "a" or "b" when two copies run behind nginx
 # Exact cache (temperature 0 only).
 CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "3600"))            # forget an answer after 1 hour
 CACHE_MAX_CHARS = int(os.getenv("CACHE_MAX_CHARS", "64000"))   # don't store huge answers
@@ -85,7 +86,7 @@ async def lifespan(app: FastAPI):
     app.state.breakers = {}
     app.state.redis = redis_client
     app.state.db = db_pool
-    log_event("startup", upstream=UPSTREAM_BASE_URL, rate_limit_fail_mode=RATE_LIMIT_FAIL_MODE,
+    log_event("startup", instance=INSTANCE_NAME, upstream=UPSTREAM_BASE_URL, rate_limit_fail_mode=RATE_LIMIT_FAIL_MODE,
               token_budget_fail_mode=TOKEN_BUDGET_FAIL_MODE, default_max_tokens=DEFAULT_MAX_TOKENS,
               max_retries=MAX_RETRIES, first_token_timeout_s=FIRST_TOKEN_TIMEOUT, total_timeout_s=TOTAL_TIMEOUT,
               providers=sorted(app.state.providers), breaker_failures=BREAKER_FAILURES, breaker_open_s=BREAKER_OPEN_S,
@@ -99,6 +100,32 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="TokenGate", lifespan=lifespan)
+
+
+class InstanceHeader:
+    """Adds `x-tokengate-instance` to every response, so you can see which copy answered.
+
+    Written as plain ASGI (not @app.middleware("http")) because that kind of middleware
+    can interfere with streaming responses and client-disconnect handling.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_header(message):
+            if message["type"] == "http.response.start":
+                message["headers"] = [*message.get("headers", []),
+                                      (b"x-tokengate-instance", INSTANCE_NAME.encode())]
+            await send(message)
+
+        await self.app(scope, receive, send_with_header)
+
+
+app.add_middleware(InstanceHeader)
 
 
 class ClosingStreamingResponse(StreamingResponse):

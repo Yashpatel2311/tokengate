@@ -1,5 +1,5 @@
-# Prometheus (in Docker) visits the gateway (on your Mac) every 5 seconds.
-# host.docker.internal = "the computer running Docker", seen from inside a container.
+# Prometheus visits each gateway instance directly (inside Docker) every 5 seconds.
+# Each one gets its own "instance" label, so you can compare gateway-a and gateway-b.
 global:
   scrape_interval: 5s
 
@@ -7,4 +7,4 @@ scrape_configs:
   - job_name: tokengate
     metrics_path: /metrics
     static_configs:
-      - targets: ["host.docker.internal:8080"]
+      - targets: ["gateway-a:8080", "gateway-b:8080"]

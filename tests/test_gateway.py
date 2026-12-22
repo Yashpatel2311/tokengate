@@ -268,3 +268,11 @@ async def test_empty_retry_budget_means_no_retries(client):
     r = await client.post(URL, json={"model": "mock-500", "messages": MSG, "max_tokens": 3})
     assert r.status_code == 500
     assert mock_server.CALLS.count("mock-500") == 1
+
+
+async def test_every_response_says_which_instance_answered(client):
+    r = await client.get("/health/live")
+    assert r.headers["x-tokengate-instance"] == "local"
+    r = await client.post(URL, json={"model": "mock", "messages": MSG, "max_tokens": 3, "stream": True})
+    assert r.headers["x-tokengate-instance"] == "local"
+    assert sse_events(r.text)[-1] == "data: [DONE]"

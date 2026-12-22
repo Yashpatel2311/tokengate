@@ -1,8 +1,46 @@
+# The whole system with one command:  docker compose up -d --build
+#
+#   client ──► nginx :8080 ──┬──► gateway-a ──┐
+#                            └──► gateway-b ──┼──► redis, postgres
+#                                             └──► mock-primary :9000, mock-backup :9001, Ollama (on your Mac)
+#   prometheus :9090 ──► scrapes gateway-a and gateway-b
+#
+# Inside Docker, services find each other by name (redis, postgres, gateway-a, ...).
+
+x-gateway: &gateway
+  build: .
+  image: tokengate:dev
+  environment: &gateway-env
+    DATABASE_URL: postgresql://tokengate:tokengate_dev_only@postgres:5432/tokengate
+    REDIS_URL: redis://redis:6379/0
+    MOCK_PRIMARY_URL: http://mock-primary:9000/v1
+    MOCK_BACKUP_URL: http://mock-backup:9001/v1
+    MOCK_PAID_URL: http://mock-backup:9001/v1
+    # Ollama runs on your Mac, outside Docker:
+    OLLAMA_BASE_URL: http://host.docker.internal:11434/v1
+    UPSTREAM_BASE_URL: http://host.docker.internal:11434/v1
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  depends_on:
+    redis: { condition: service_healthy }
+    postgres: { condition: service_healthy }
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health/live', timeout=2)"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+  restart: unless-stopped
+
 services:
   redis:
     image: redis:7-alpine
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
 
   postgres:
     image: postgres:16-alpine
@@ -14,6 +52,50 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # On a brand-new (empty) database, Postgres runs these files once, in name order.
+      # Your existing database already has the tables, so they are skipped.
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tokengate", "-d", "tokengate"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  mock-primary:
+    image: tokengate:dev
+    build: .
+    command: ["uvicorn", "mock_upstream.server:app", "--host", "0.0.0.0", "--port", "9000"]
+    ports:
+      - "9000:9000"   # so you can still flip the outage switch from your Mac
+
+  mock-backup:
+    image: tokengate:dev
+    build: .
+    command: ["uvicorn", "mock_upstream.server:app", "--host", "0.0.0.0", "--port", "9001"]
+    ports:
+      - "9001:9001"
+
+  gateway-a:
+    <<: *gateway
+    environment:
+      <<: *gateway-env
+      INSTANCE_NAME: a
+
+  gateway-b:
+    <<: *gateway
+    environment:
+      <<: *gateway-env
+      INSTANCE_NAME: b
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"     # the ONE address clients use: http://localhost:8080
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      gateway-a: { condition: service_healthy }
+      gateway-b: { condition: service_healthy }
 
   prometheus:
     image: prom/prometheus:v3.13.0
@@ -21,8 +103,6 @@ services:
       - "9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-    extra_hosts:
-      - "host.docker.internal:host-gateway"  # needed on Linux; Docker Desktop on Mac has it already
 
 volumes:
   pgdata:
