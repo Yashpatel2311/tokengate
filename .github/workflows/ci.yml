@@ -1,0 +1,84 @@
+# Runs on every push to main and on every pull request.
+# Two jobs run side by side:
+#   tests  - all pytest tests (Redis tests start a real Redis with Testcontainers)
+#   stack  - builds the Docker image, starts the whole Compose stack, and sends real
+#            requests through nginx, exactly like you do on your Mac
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip                     # reuse downloaded packages between runs
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install packages
+        run: pip install -r requirements-dev.txt
+
+      - name: Run all tests
+        run: pytest -v
+
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Check the Compose file
+        run: docker compose config --quiet
+
+      - name: Build and start the whole stack
+        # --wait: return only when every container is running and the healthchecks pass
+        run: docker compose up -d --build --wait
+
+      - name: Health check through nginx
+        run: curl --fail --silent --show-error http://localhost:8080/health/live
+
+      - name: Real requests through nginx (round robin, streaming, metrics blocked)
+        run: |
+          set -euo pipefail
+          # Create a key inside a gateway container (the database is fresh, made by the migrations).
+          KEY=$(docker compose exec -T gateway-a python scripts/create_key.py ci --rpm 60 --tpm 20000 | grep -o 'tg_[A-Za-z0-9_-]*')
+          ask() {
+            curl --silent --show-error --fail -D - -o /dev/null http://localhost:8080/v1/chat/completions \
+              -H "Content-Type: application/json" -H "Authorization: Bearer $KEY" \
+              -d '{"model":"chat-demo","messages":[{"role":"user","content":"hi"}],"max_tokens":5}' \
+              | tr -d '\r' | grep -i '^x-tokengate-instance' | awk '{print $2}'
+          }
+          INSTANCES="$(ask) $(ask) $(ask) $(ask)"
+          echo "instances that answered: $INSTANCES"
+          echo "$INSTANCES" | grep -q a
+          echo "$INSTANCES" | grep -q b
+
+          STREAM=$(curl --silent --show-error --fail -N http://localhost:8080/v1/chat/completions \
+            -H "Content-Type: application/json" -H "Authorization: Bearer $KEY" \
+            -d '{"model":"chat-demo","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"stream":true}')
+          echo "$STREAM" | tail -n 3
+          echo "$STREAM" | grep -q 'data: \[DONE\]'
+
+          test "$(curl --silent -o /dev/null -w '%{http_code}' http://localhost:8080/metrics)" = "404"
+          echo "all stack checks passed"
+
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs --tail 50
+
+      - name: Stop everything
+        if: always()
+        run: docker compose down -v

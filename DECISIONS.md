@@ -101,4 +101,4 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **nginx:** proxy_buffering off so streams arrive token by token; proxy_read_timeout 130 s (above the gateway's 120 s total); proxy_next_upstream only on connect errors/timeouts, so a POST that reached a gateway is never sent twice; /metrics returns 404 from outside, and Prometheus scrapes each instance inside Docker.
 **Visibility:** every response carries x-tokengate-instance (a or b), added by a plain ASGI middleware so streaming and disconnect handling are untouched.
 **Fresh setup:** on an empty database, Postgres runs migrations/*.sql once from docker-entrypoint-initdb.d.
-**Measured:** (fill in) round robin a/b/a/b; 20 requests at once with a 10/min key through nginx gave 10 × 200 and 10 × 429 across both instances; with gateway-a stopped, every request still returned 200 from gateway-b.
+**Measured:** round robin a/b/a/b; 20 requests at once with a 10/min key through nginx gave 10 × 200 and 10 × 429 across both instances; with gateway-a stopped, every request still returned 200 from gateway-b.
