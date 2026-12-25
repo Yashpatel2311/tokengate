@@ -16,10 +16,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Get the code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip                     # reuse downloaded packages between runs
@@ -38,7 +38,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Get the code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Check the Compose file
         run: docker compose config --quiet
