@@ -102,3 +102,12 @@ Setup: llama3.2:1b on Ollama, Apple M5, everything local.
 **Visibility:** every response carries x-tokengate-instance (a or b), added by a plain ASGI middleware so streaming and disconnect handling are untouched.
 **Fresh setup:** on an empty database, Postgres runs migrations/*.sql once from docker-entrypoint-initdb.d.
 **Measured:** round robin a/b/a/b; 20 requests at once with a 10/min key through nginx gave 10 × 200 and 10 × 429 across both instances; with gateway-a stopped, every request still returned 200 from gateway-b.
+
+## D-16 · Load test and fault runs · 2026-12-25
+**Tool:** scripts/load_test.py (Python, httpx): N users each send streaming requests back to back through nginx; records status, TTFT, total time, whether [DONE] arrived, and the instance. k6 was not used, to avoid depending on an SSE extension.
+**Setup:** Docker Compose stack on a MacBook (Apple M5), 2 gateways behind nginx, model chat-demo (mock: 50 ms per chunk, 20 tokens, so about 1 s per answer), key with a very high limit.
+**Baseline (20 users, 30 s):** 580 requests, 18.8 req/s, 0% errors; TTFT p50 10 ms / p95 29 ms / p99 40 ms; total p50 1,060 ms / p95 1,092 ms; split a 290 / b 290. Throughput matches users / seconds per request (20 / 1.06 s = 18.9): the model is the bottleneck; the gateway adds about 10 ms before the first token.
+**Cache (temperature 0, 20 users, 15 s):** 10,688 requests, 711.6 req/s (38x the baseline), 0% errors, total p50 14 ms / p95 85 ms.
+**Gateway-a stopped mid-run (docker compose stop), then restarted:** 763 requests, 0% errors, 0 cut streams (a 180 / b 583). A graceful stop lets in-flight streams finish while nginx sends new requests to gateway-b. A crash (docker kill) would give no such warning.
+**Model outage (mock-primary down about 10 s):** 580 requests, 0% errors; breakers and failover moved traffic to mock-backup. A small dip (90 instead of 100 per 5 s) while the first requests tried the primary before its breaker opened.
+**Redis stopped about 8 s:** 503 only while Redis was down (token budget fails closed; each refusal took about 1 ms, so the script retried quickly and the count of 2,533 is inflated); back to 100% ok as soon as Redis returned, with no restart.
